@@ -21,6 +21,13 @@ on:
           - packages
           - lib
           - both
+      queue_version_bump:
+        description: 'Stable MQ and TQ version increment'
+        type: choice
+        default: 'patch'
+        options:
+          - patch
+          - minor
 
 jobs:
   build-and-publish:
@@ -89,11 +96,11 @@ jobs:
 
       - name: Version and publish MQ
         if: inputs.publish_target == 'lib' || inputs.publish_target == 'both'
-        run: ./.github/scripts/publish-package.sh lib/mq "${{ inputs.release_type }}"
+        run: ./.github/scripts/publish-package.sh lib/mq "${{ inputs.release_type }}" "${{ inputs.queue_version_bump }}"
 
       - name: Version and publish TQ
         if: inputs.publish_target == 'lib' || inputs.publish_target == 'both'
-        run: ./.github/scripts/publish-package.sh lib/tq "${{ inputs.release_type }}"
+        run: ./.github/scripts/publish-package.sh lib/tq "${{ inputs.release_type }}" "${{ inputs.queue_version_bump }}"
 
       - name: Commit and push version changes
         if: inputs.release_type == 'latest' || inputs.release_type == 'beta'

@@ -15,7 +15,7 @@ cd "$PACKAGE_DIR"
 
 if [ "$RELEASE_TYPE" = "latest" ]; then
   echo "Publishing latest version of $(basename $PACKAGE_DIR)..."
-  bun pm version patch --no-git-tag-version
+  bun pm version "${3:-patch}" --no-git-tag-version
 elif [ "$RELEASE_TYPE" = "beta" ]; then
   echo "Publishing beta version of $(basename $PACKAGE_DIR)..."
   bun pm version prerelease --preid=beta --no-git-tag-version
