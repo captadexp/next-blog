@@ -5,7 +5,6 @@ import {TaskStore} from "../core/TaskStore.js";
 import {TaskQueuesManager} from "../core/TaskQueuesManager.js";
 import {CronTask, InMemoryAdapter} from "../adapters";
 import {InMemoryQueue, QueueName} from "@supergrowthai/mq";
-import {MemoryCacheProvider} from "memoose-js";
 import {getLogContext, runWithLogContext} from "../core/log-context.js";
 import type {IMultiTaskExecutor, ISingleTaskNonParallel, ISingleTaskParallel} from "../core/base/interfaces.js";
 import type {ITaskLifecycleProvider} from "../core/lifecycle.js";
@@ -94,18 +93,17 @@ describe("C. Single-task context propagation", () => {
 
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId()
         });
 
         const executor: ISingleTaskNonParallel<string, "log-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.success(task);
             },
@@ -134,11 +132,10 @@ describe("C. Single-task context propagation", () => {
 
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
             workerId: "worker-1"
         });
@@ -146,7 +143,7 @@ describe("C. Single-task context propagation", () => {
         const executor: ISingleTaskNonParallel<string, "log-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.success(task);
             },
@@ -179,18 +176,17 @@ describe("C. Single-task context propagation", () => {
 
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId()
         });
 
         const executor: ISingleTaskNonParallel<string, "log-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.success(task);
             },
@@ -223,11 +219,10 @@ describe("D. Parallel execution — ALS isolation", () => {
 
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId()
         });
 
@@ -235,7 +230,7 @@ describe("D. Parallel execution — ALS isolation", () => {
             multiple: false,
             parallel: true,
             chunkSize: 2,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 await delay(50); // force interleaving
                 contextsSeenByExecutor[task.id!] = getLogContext();
@@ -262,11 +257,10 @@ describe("D. Parallel execution — ALS isolation", () => {
 
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId()
         });
 
@@ -274,7 +268,7 @@ describe("D. Parallel execution — ALS isolation", () => {
             multiple: false,
             parallel: true,
             chunkSize: 2,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 if (task.id === "task-a-throw") {
                     await delay(50);
@@ -310,18 +304,17 @@ describe("E. Multi-task executor", () => {
 
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
             workerId: "worker-1"
         });
 
         const executor: IMultiTaskExecutor<string, "log-task"> = {
             multiple: true,
-            store_on_failure: true,
+
             onTasks: async (tasks, actions) => {
                 alsContext = getLogContext();
                 for (const task of tasks) {
@@ -348,17 +341,16 @@ describe("E. Multi-task executor", () => {
 
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId()
         });
 
         const executor: IMultiTaskExecutor<string, "log-task"> = {
             multiple: true,
-            store_on_failure: true,
+
             onTasks: async (tasks, actions) => {
                 for (const task of tasks) {
                     taskContextsRead[task.id!] = (task as any).metadata?.log_context;
@@ -386,18 +378,17 @@ describe("F. Child task inheritance", () => {
     it("F1: child tasks inherit parent log_context with child keys winning", async () => {
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId()
         });
 
         const executor: ISingleTaskNonParallel<string, "log-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.addTasks([
                     makeTask("", "log-task", {
@@ -429,11 +420,10 @@ describe("F. Child task inheritance", () => {
     it("F2: child key takes precedence over parent key", async () => {
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId()
         });
 
@@ -442,7 +432,7 @@ describe("F. Child task inheritance", () => {
         const executor: ISingleTaskNonParallel<string, "log-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.addTasks([
                     makeTask("", "log-task", {
@@ -470,18 +460,17 @@ describe("F. Child task inheritance", () => {
     it("F3: parent with no log_context — child keeps its own context unchanged", async () => {
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId()
         });
 
         const executor: ISingleTaskNonParallel<string, "log-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.addTasks([
                     makeTask("", "log-task", {
@@ -515,19 +504,18 @@ describe("G. Retry persistence", () => {
 
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId()
         });
 
         const executor: ISingleTaskNonParallel<string, "log-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
-            default_retries: 2,
+
+            retries: 2,
             onTask: async (task, actions) => {
                 attempt++;
                 if (attempt === 1) {
@@ -580,18 +568,17 @@ describe("H. Async handoff", () => {
 
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId()
         });
 
         const executor: ISingleTaskNonParallel<string, "log-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             asyncConfig: {handoffTimeout: 50},
             onTask: async (task, actions) => {
                 await delay(100); // past handoff timeout
@@ -631,11 +618,10 @@ describe("I. Lifecycle events", () => {
 
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
             lifecycleProvider
         });
@@ -643,7 +629,7 @@ describe("I. Lifecycle events", () => {
         const executor: ISingleTaskNonParallel<string, "log-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.success(task);
             },
@@ -670,11 +656,10 @@ describe("I. Lifecycle events", () => {
 
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
             lifecycleProvider
         });
@@ -682,7 +667,7 @@ describe("I. Lifecycle events", () => {
         const executor: ISingleTaskNonParallel<string, "log-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.fail(task, new Error("deliberate failure"));
             },
@@ -709,18 +694,13 @@ describe("I. Lifecycle events", () => {
 
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
-        const taskHandler = new TaskHandler<string>(
-            messageQueue, taskQueue, databaseAdapter, cacheProvider,
-            undefined, undefined,
-            {lifecycleProvider}
-        );
+        const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter, lifecycleProvider});
 
         const executor: ISingleTaskNonParallel<string, "log-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.success(task);
             },
@@ -755,10 +735,8 @@ describe("J. Size validation", () => {
 
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
-        const taskHandler = new TaskHandler<string>(
-            messageQueue, taskQueue, databaseAdapter, cacheProvider
+        const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter}
         );
 
         const task = makeTask(databaseAdapter.generateId(), "log-task", {
@@ -791,10 +769,8 @@ describe("J. Size validation", () => {
 
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
-        const taskHandler = new TaskHandler<string>(
-            messageQueue, taskQueue, databaseAdapter, cacheProvider
+        const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter}
         );
 
         const task = makeTask(databaseAdapter.generateId(), "log-task", {
@@ -818,10 +794,8 @@ describe("J. Size validation", () => {
     it("J3: log_context within limits — preserved unchanged", async () => {
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
-        const taskHandler = new TaskHandler<string>(
-            messageQueue, taskQueue, databaseAdapter, cacheProvider
+        const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter}
         );
 
         // 3 keys totaling ~100 bytes
@@ -851,11 +825,10 @@ describe("K. Runtime key collision", () => {
 
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
             workerId: "real-worker"
         });
@@ -863,7 +836,7 @@ describe("K. Runtime key collision", () => {
         const executor: ISingleTaskNonParallel<string, "log-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 alsContext = getLogContext();
                 actions.success(task);
@@ -894,18 +867,17 @@ describe("L. actions.log", () => {
 
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId()
         });
 
         const executor: ISingleTaskNonParallel<string, "log-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.log.info("test message from executor");
                 actions.success(task);
@@ -935,18 +907,17 @@ describe("L. actions.log", () => {
 
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
             workerId: "worker-1"
         });
 
         const executor: IMultiTaskExecutor<string, "log-task"> = {
             multiple: true,
-            store_on_failure: true,
+
             onTasks: async (tasks, actions) => {
                 actions.log.info("processing batch");
                 for (const task of tasks) {
@@ -983,18 +954,17 @@ describe("M. Value sanitization", () => {
 
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId()
         });
 
         const executor: ISingleTaskNonParallel<string, "log-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.success(task);
             },

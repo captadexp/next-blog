@@ -1,7 +1,57 @@
 # @supergrowthai/tq
 
-A clean, dependency-injection based task queue management library with multiple executor types and async task handling.
-Built on top of `@supergrowthai/mq` for flexible message queue backends.
+## Version 2
+
+Register executors on the same queue manager used by the worker. Start the handler once. Every managed execution, including recovery and retries, arrives through MQ.
+
+```ts
+const registry = new TaskQueuesManager(messageQueue)
+registry.register('events', 'app-event', {
+    multiple: true,
+    async onTasks(tasks, actions) {
+        await ingest(tasks)
+        actions.successAll()
+    }
+})
+registry.register('payments', 'charge', {
+    multiple: false,
+    parallel: false,
+    durable: {leaseTimeoutMs: 30000, executionTimeoutMs: 600000},
+    retries: 3,
+    retryDelayMs: 2000,
+    async onTask(task, actions) {
+        const receipt = await charge(task.payload, actions.signal)
+        actions.success(task, receipt)
+    }
+})
+const worker = new TaskHandler({
+    messageQueue,
+    taskQueuesManager: registry,
+    storage,
+    queues: {events: {batchSize: 5000, concurrency: 1}, payments: {batchSize: 10, concurrency: 2}}
+})
+await worker.start()
+```
+
+Submit with `worker.addTasks(tasks)` and drain with `await worker.shutdown()`. Supply the same policies on producers and workers. Register application types through MQ's `QueueRegistry` and `MessagePayloadRegistry`.
+
+### Execution and recovery
+
+- Immediate standard tasks skip TQ storage on success. For partial results call `actions.success(task)` or `actions.fail(task, error)` per item. Failed events are persisted for retry or quarantine before acknowledgement. If persistence fails, MQ may redeliver successful siblings too.
+- Future tasks, flow steps and durable executors persist before publication. The scheduler scans at startup and every second by default. A lost publication can be sent again when its dispatch lease expires. Duplicate notices compete for one conditional execution claim.
+- Each execution consumes an attempt before user code starts. The default is zero retries. Set `retries` explicitly for critical work. A value of three permits four attempts. Normal retries use jittered exponential backoff capped at five minutes. An expired execution lease is eligible immediately on the next scan.
+- The execution lease defaults to 30 seconds, renewed every third of the lease, with a ten-minute deadline. Restart respects a live lease held by another worker. Observe `actions.signal` and pass stable idempotency keys to external services. A stale worker can still perform external side effects.
+- Resource locking is optional. Supply `lockProvider` and set `lock: true` for task identity or `lock: {key, ttlMs}` for a shared resource. Lock contention does not consume attempts. Use a distributed provider across processes.
+- A finalizing task records pending children and the join identity. Recovery can finish publishing them without rerunning the parent. A conflicting child ID leaves the parent recoverable. Configure a shared barrier on every flow worker. Redis keeps unfinished barriers and terminal markers beyond the result TTL.
+
+### Operations
+
+Use `pause`, `resume`, `getQueueLag`, `getWorkerStats`, `getStalledTasks` and `getQuarantinedTasks` to inspect workers. Review side effects before calling `retryQuarantinedTask(id)` or `discardQuarantinedTask(id)`. Replay resets the attempt budget. Observe `lifecycleProvider.onReliabilityEvent` for dispatch failures, retries, lease loss, stalled work and quarantine.
+
+See the [v2 rollout guide](../../docs/rfc-006-tq-mq-v2/README.md) for schema requirements and migration.
+
+<details>
+<summary>Archived v1 examples and interfaces</summary>
 
 ## Features
 
@@ -1214,3 +1264,5 @@ adapters.
 ## License
 
 MIT
+
+</details>

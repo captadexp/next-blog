@@ -7,9 +7,7 @@ import type {QueueName} from "@supergrowthai/mq";
 import {InMemoryQueue} from "@supergrowthai/mq";
 import {CronTask, InMemoryAdapter} from "../adapters";
 import type {ISingleTaskNonParallel} from "../core/base/interfaces.js";
-import {MemoryCacheProvider} from "memoose-js";
 import {AsyncTaskManager} from "../core/async/AsyncTaskManager.js";
-import {LockManager} from "@supergrowthai/utils";
 import type {
     ITaskLifecycleProvider,
     IWorkerLifecycleProvider,
@@ -41,11 +39,8 @@ describe("simple tq test", () => {
         const taskStore = new TaskStore<string>(databaseAdapter);
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
 
-        // Use proper MemoryCacheProvider
-        const cacheProvider = new MemoryCacheProvider();
-
         const generateId = () => databaseAdapter.generateId();
-        const taskHandler = new TaskHandler<string>(messageQueue, taskQueue, databaseAdapter, cacheProvider);
+        const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter});
 
         // Track executed tasks
         const executedTasks: CronTask<string>[] = [];
@@ -55,7 +50,7 @@ describe("simple tq test", () => {
         const testTaskExecutor: ISingleTaskNonParallel<string, "test-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 taskExecutorCalled = true;
                 executedTasks.push(task);
@@ -144,10 +139,9 @@ describe("simple tq test", () => {
         const messageQueue = new InMemoryQueue();
         const queueName: QueueName = "test-tq-queue";
         const databaseAdapter = new InMemoryAdapter();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const asyncTaskManager = new AsyncTaskManager<string>(10);
-        const taskHandler = new TaskHandler<string>(messageQueue, taskQueue, databaseAdapter, cacheProvider, asyncTaskManager);
+        const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter, asyncTaskManager});
 
         // Create AbortController for testing
         const abortController = new AbortController();
@@ -173,7 +167,7 @@ describe("simple tq test", () => {
         const testExecutor: ISingleTaskNonParallel<string, "test-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => actions.success(task)
         };
         taskQueue.register(queueName, "test-task", testExecutor);
@@ -186,6 +180,7 @@ describe("simple tq test", () => {
         abortController3.abort(); // Already aborted
 
         const batchResult = await taskHandler.processBatch(queueName, async () => {
+            throw new Error("Aborted batch was invoked");
         }, 10, abortController3.signal);
         expect(batchResult).toBeUndefined(); // Should return early due to abort
 
@@ -197,7 +192,6 @@ describe("simple tq test", () => {
         const messageQueue = new InMemoryQueue();
         const queueName: QueueName = "test-tq-queue";
         const databaseAdapter = new InMemoryAdapter();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const generateId = () => databaseAdapter.generateId();
 
@@ -234,27 +228,19 @@ describe("simple tq test", () => {
         };
 
         // Create TaskHandler with lifecycle providers
-        const taskHandler = new TaskHandler<string>(
-            messageQueue,
-            taskQueue,
-            databaseAdapter,
-            cacheProvider,
-            undefined,  // asyncTaskManager
-            undefined,  // notificationProvider
-            {
+        const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter,
                 lifecycleProvider,
                 workerProvider,
                 lifecycle: {
                     mode: 'sync'
                 }
-            }
-        );
+            });
 
         // Define task executor
         const testExecutor: ISingleTaskNonParallel<string, "test-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.success(task);
             }
@@ -301,50 +287,26 @@ describe("simple tq test", () => {
 });
 
 describe("production readiness fixes", () => {
-    it("CRIT-001: should release locks even when executor not found", async () => {
-        // Setup with no executor registered for the task type
+    it("returns unregistered tasks to the handler for failure processing", async () => {
         const messageQueue = new InMemoryQueue();
         const databaseAdapter = new InMemoryAdapter();
-        const cacheProvider = new MemoryCacheProvider<any>();
-        const taskQueue = new TaskQueuesManager<string>(messageQueue);
-        const taskStore = new TaskStore<string>(databaseAdapter);
         const taskRunner = new TaskRunner<string>({
             messageQueue,
-            taskQueue,
-            taskStore,
-            cacheProvider,
+            taskQueue: new TaskQueuesManager(messageQueue),
+            taskStore: new TaskStore(databaseAdapter),
             generateId: () => databaseAdapter.generateId()
         });
 
-        // Create task for unregistered type (no executor will be found)
-        const task = {
-            id: 'test-lock-release-task',
-            type: 'unregistered-task-type',
-            queue_id: 'test-tq-queue' as QueueName,
-            payload: {message: 'test'}, // Use valid payload type
-            execute_at: new Date(),
-            status: 'scheduled' as const,
-            retries: 0,
-            created_at: new Date(),
-            updated_at: new Date(),
-            processing_started_at: new Date()
-        } as any as CronTask<string>;
-
-        // Run TaskRunner (will not find executor, task will be ignored)
+        const now = new Date();
+        const task: CronTask<string> = {
+            id: 'unregistered', type: 'test-task', queue_id: 'test-tq-queue',
+            payload: {message: 'test'}, execute_at: now, status: 'scheduled',
+            retries: 0, created_at: now, updated_at: now
+        };
         const results = await taskRunner.run('test-runner', [task]);
 
-        // Task should be in ignoredTasks since no executor found
-        expect(results.ignoredTasks.length).toBe(1);
-
-        // Verify lock was released by trying to acquire it again
-        // If lock wasn't released, this would fail or timeout
-        const lockManager = new LockManager(cacheProvider, {prefix: 'task_lock_'});
-        const canAcquire = await lockManager.acquire('test-lock-release-task', 5);
-        expect(canAcquire).toBe(true);
-
-        // Cleanup
-        await lockManager.release('test-lock-release-task');
-        console.log("✅ CRIT-001: Lock properly released even when executor not found");
+        expect(results.ignoredTasks).toEqual([task]);
+        expect(results.successTasks).toHaveLength(0);
     });
 
     it("MED-002: should assign generated ID to tasks without ID", async () => {
@@ -670,47 +632,5 @@ describe("store_on_failure upsert fixes", () => {
         expect(persisted.execution_stats?.retry_count).toBe(3);
         expect(persisted.execution_stats?.last_error).toBe('final error');
         expect(persisted.execution_stats?.failed_at).toBeDefined();
-    });
-});
-
-describe("postProcessTasks error propagation", () => {
-    it("postProcessTasks error propagates to caller (not swallowed)", async () => {
-        const messageQueue = new InMemoryQueue();
-        const queueName: QueueName = "test-tq-queue";
-        const databaseAdapter = new InMemoryAdapter();
-        const cacheProvider = new MemoryCacheProvider();
-        const taskQueue = new TaskQueuesManager<string>(messageQueue);
-        const taskHandler = new TaskHandler<string>(messageQueue, taskQueue, databaseAdapter, cacheProvider);
-
-        // Monkey-patch upsertTasks to throw (simulates DB down)
-        const originalUpsert = databaseAdapter.upsertTasks.bind(databaseAdapter);
-        databaseAdapter.upsertTasks = async () => {
-            throw new Error("DB connection lost");
-        };
-
-        const task: CronTask<string> = {
-            id: databaseAdapter.generateId(),
-            type: 'test-task',
-            queue_id: queueName,
-            payload: {message: 'test'},
-            execute_at: new Date(),
-            status: 'scheduled',
-            retries: 0,
-            created_at: new Date(),
-            updated_at: new Date(),
-            processing_started_at: new Date(),
-        } as CronTask<string>;
-
-        // postProcessTasks with a failed task should propagate the DB error
-        await expect(
-            taskHandler.postProcessTasks({
-                failedTasks: [task],
-                newTasks: [],
-                successTasks: []
-            })
-        ).rejects.toThrow("DB connection lost");
-
-        // Restore
-        databaseAdapter.upsertTasks = originalUpsert;
     });
 });

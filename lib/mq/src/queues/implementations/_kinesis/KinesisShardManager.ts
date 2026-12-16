@@ -1,4 +1,5 @@
-import {KinesisClient, ListShardsCommand} from '@aws-sdk/client-kinesis';
+import {KinesisClient, ListShardsCommand, type Shard} from '@aws-sdk/client-kinesis';
+import type {ShardLeaser} from '../../../shard';
 import {Logger, LogLevel} from "@supergrowthai/utils";
 import {QueueName} from '../../../core';
 
@@ -19,31 +20,38 @@ export class KinesisShardManager {
     ) {
     }
 
-    /**
-     * Lists all available shards for a stream
-     *
-     * TODO(P5): No handling of shard splits/merges (resharding). Returns current
-     *   shards but doesn't detect parent/child relationships after a split.
-     *   Add when resharding is needed in production.
-     */
-    async listShards(streamId: QueueName): Promise<string[]> {
+    async listShardDetails(streamId: QueueName): Promise<Shard[]> {
         try {
-            const shards = await this.kinesis.send(new ListShardsCommand({
-                StreamName: streamId as unknown as string
-            }));
-
-            if (!shards.Shards?.length) {
-                logger.info(`[${this.instanceId}] [${streamId}] No shards found`);
-                return [];
-            }
-
-            return shards.Shards
-                .filter((s) => s.ShardId)
-                .map((s) => s.ShardId!);
+            const shards: Shard[] = [];
+            let token: string | undefined;
+            do {
+                const page = await this.kinesis.send(new ListShardsCommand(token ? {NextToken: token} : {StreamName: streamId}));
+                if (!page.Shards) throw new Error('Kinesis did not return shard data');
+                if (page.Shards.some(shard => !shard.ShardId)) throw new Error('Kinesis returned a shard without an ID');
+                shards.push(...page.Shards);
+                token = page.NextToken;
+            } while (token);
+            return shards;
         } catch (error) {
             logger.error(`[${this.instanceId}] [${streamId}] Error listing shards:`, error);
             throw error;
         }
+    }
+
+    async listShards(streamId: QueueName): Promise<string[]> {
+        return (await this.listShardDetails(streamId)).flatMap(shard => shard.ShardId ? [shard.ShardId] : []);
+    }
+
+    async listEligibleShards(streamId: QueueName, leaser: ShardLeaser, waitForParents = true): Promise<string[]> {
+        const shards = await this.listShardDetails(streamId);
+        const ids = new Set(shards.flatMap(shard => shard.ShardId ? [shard.ShardId] : []));
+        const completed = new Set<string>();
+        await Promise.all([...ids].map(async id => { if (await leaser.isShardComplete(id)) completed.add(id); }));
+        return shards.flatMap(shard => {
+            if (!shard.ShardId || completed.has(shard.ShardId)) return [];
+            const parents = [shard.ParentShardId, shard.AdjacentParentShardId];
+            return waitForParents && parents.some(parent => parent && ids.has(parent) && !completed.has(parent)) ? [] : [shard.ShardId];
+        });
     }
 
     /**

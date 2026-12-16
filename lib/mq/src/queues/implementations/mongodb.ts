@@ -1,3 +1,4 @@
+import {deliveryUntil, processClaimed} from './delivery-lease';
 import type {
     BaseMessage,
     IMessageQueue,
@@ -6,59 +7,45 @@ import type {
     QueueLifecycleConfig
 } from "../../core";
 import {getEnvironmentQueueName, QueueName} from "../../core";
-import {CacheProvider} from "memoose-js";
-import {LockManager, Logger, LogLevel} from "@supergrowthai/utils";
+import {Logger, LogLevel} from "@supergrowthai/utils";
 import {ObjectId} from "bson";
 import {Collection} from "mongodb";
 
 const logger = new Logger('MongoDBQueue', LogLevel.INFO);
 
-// Retry configuration
-const DEFAULT_MAX_RETRIES = 3;
-const DEFAULT_RETRY_AFTER_MS = 30000; // 30 seconds
 
 /**
  * MongoDB-backed message queue implementation.
  *
  * @description Persists messages to MongoDB collection with status tracking.
- * Uses application-level locking for single-instance deployments.
  *
- * @use-case Single-instance production deployments
- * @multi-instance NOT SAFE - uses application-level lock, not distributed lock.
- *   For multi-instance, use KinesisQueue with Redis lock provider.
  * @persistence Full - messages stored in MongoDB until processed/expired
  * @requires MongoDB connection via abstract `collection` getter
  *
  * @features
  * - execute_at scheduling: messages only consumed when execute_at <= now
  * - expires_at expiration: messages marked 'expired' if past expiry
- * - Retry logic: 3 attempts with 30s backoff on failure
  *
  * @example
  * ```typescript
  * class MyMongoQueue extends MongoDBQueue {
  *   get collection() { return db.collection('messages'); }
  * }
- * const queue = new MyMongoQueue(cacheAdapter);
  * ```
  */
 export abstract class MongoDBQueue implements IMessageQueue<ObjectId> {
     private isRunning: boolean = false;
     private processingIntervals: Map<QueueName, NodeJS.Timeout> = new Map();
-    private lockManager: LockManager;
     private registeredQueues: Set<QueueName> = new Set();
     private lifecycleProvider?: IQueueLifecycleProvider;
     private lifecycleMode: 'sync' | 'async' = 'async';
+    private readonly active = new Set<Promise<unknown>>();
     private consumerId: string;
 
-    protected constructor(private cacheAdapter: CacheProvider<string>) {
-        this.lockManager = new LockManager(cacheAdapter, {
-            prefix: 'mq-lock:',
-            defaultTimeout: 300 // 5 minutes lock by default
-        });
+    protected constructor() {
         this.consumerId = `mongodb-${process.pid}-${Date.now()}`;
         logger.warn(
-            `MongoDBQueue: when used with TQ force_store tasks, the MQ collection must be ` +
+            `MongoDBQueue: the MQ collection must be ` +
             `separate from the Task DB collection to avoid duplicate _id conflicts.`
         );
     }
@@ -85,12 +72,12 @@ export abstract class MongoDBQueue implements IMessageQueue<ObjectId> {
         try {
             const messagesToInsert = messages
                 .map(message => {
-                    const {id, ...messageData} = message;
+                    const messageData = message;
                     return {
                         ...messageData,
                         queue_id: queueId,
-                        _id: id || new ObjectId(),
-                        created_at: message.created_at || new Date()
+                        _id: new ObjectId(), status: 'scheduled' as const, delivery_id: crypto.randomUUID(), delivery_attempt: 0,
+                        created_at: message.created_at
                     };
                 });
 
@@ -118,7 +105,7 @@ export abstract class MongoDBQueue implements IMessageQueue<ObjectId> {
         }
     }
 
-    abstract get collection(): Promise<Collection<Omit<BaseMessage<ObjectId>, 'id'> & { _id?: ObjectId }>>;
+    abstract get collection(): Promise<Collection<BaseMessage<ObjectId> & { _id?: ObjectId }>>;
 
     register(queueId: QueueName): void {
         const normalizedQueueId = getEnvironmentQueueName(queueId);
@@ -130,11 +117,11 @@ export abstract class MongoDBQueue implements IMessageQueue<ObjectId> {
         return "mongodb";
     }
 
-    async consumeMessagesStream<T = void>(queueId: QueueName, processor: MessageConsumer<ObjectId, T>, signal?: AbortSignal): Promise<T> {
+    async consumeMessagesStream(queueId: QueueName, processor: MessageConsumer<ObjectId>, signal?: AbortSignal, batchSize?: number): Promise<void> {
         queueId = getEnvironmentQueueName(queueId);
 
         if (signal?.aborted) {
-            return undefined as T;
+            return;
         }
 
         if (!this.registeredQueues.has(queueId)) {
@@ -158,7 +145,7 @@ export abstract class MongoDBQueue implements IMessageQueue<ObjectId> {
 
             const interval = setInterval(async () => {
                 if (this.isRunning && (!signal || !signal.aborted)) {
-                    await this.consumeMessagesBatch(queueId, processor);
+                    await this.consumeMessagesBatch(queueId, processor, batchSize).catch(error => logger.error("Delivery failed", error));
                 }
             }, 5000);
 
@@ -187,139 +174,60 @@ export abstract class MongoDBQueue implements IMessageQueue<ObjectId> {
         }
 
         logger.info(`Started consuming from MongoDB queue ${queueId}`);
-        await this.consumeMessagesBatch(queueId, processor);
+        await this.consumeMessagesBatch(queueId, processor, batchSize);
 
-        return undefined as T
+        return
     }
 
-    async consumeMessagesBatch<T = void>(
+    async consumeMessagesBatch(
         queueId: QueueName,
-        processor: MessageConsumer<ObjectId, T>,
+        processor: MessageConsumer<ObjectId>,
         limit: number = 10
-    ): Promise<T> {
+    ): Promise<void> {
+        const operation = this.deliver(queueId, processor, limit);
+        this.active.add(operation);
+        try { return await operation; }
+        finally { this.active.delete(operation); }
+    }
+
+    private async deliver(
+        queueId: QueueName,
+        processor: MessageConsumer<ObjectId>,
+        limit: number = 10
+    ): Promise<void> {
         queueId = getEnvironmentQueueName(queueId);
 
-        if (!this.isRunning) return undefined as T;
+        if (!this.isRunning) return;
 
         if (!this.registeredQueues.has(queueId)) {
             throw new Error(`Queue ${queueId} is not registered`);
         }
 
+        const now = new Date();
+        const token = crypto.randomUUID();
         const collection = await this.collection;
-
-        //fixme if we have 2 runners and instance id is same, they might query exactly at the same time, causing double processing
-        const lockKey = `queue:${queueId}:${process.env.INSTANCE_ID || 'default'}`;
-        const lockAcquired = await this.lockManager.acquire(lockKey, 60);
-        if (!lockAcquired) return undefined as T;
-
-        try {
-            const now = new Date();
-
-            // Mark expired messages before fetching
-            await collection.updateMany(
-                {
-                    queue_id: queueId,
-                    status: 'scheduled',
-                    expires_at: {$lt: now, $exists: true}
-                } as any,
-                {$set: {status: 'expired', updated_at: now}}
-            );
-
-            // Fetch messages that are ready to execute (execute_at <= now) and not expired
-            const messages = await collection.find({
-                queue_id: queueId,
-                status: 'scheduled',
-                execute_at: {$lte: now},
-                $or: [
-                    {expires_at: {$exists: false}},
-                    {expires_at: {$gt: now}}
-                ]
-            } as any).limit(limit).toArray();
-
-            if (messages.length === 0) {
-                return undefined as T;
-            }
-
-            const messageIds = messages.map((message) => message._id);
-            await collection.updateMany(
-                {_id: {$in: messageIds}},
-                {$set: {status: 'processing', processing_started_at: new Date(), updated_at: new Date()}}
-            );
-
-            try {
-                const messagesForProcessor = messages
-                    .map(message => {
-                        const {_id, ...messageData} = message;
-                        return {
-                            ...messageData,
-                            id: _id
-                        };
-                    });
-
-                // Emit onMessageConsumed for each message
-                if (this.lifecycleProvider?.onMessageConsumed) {
-                    const nowMs = Date.now();
-                    for (const msg of messagesForProcessor) {
-                        const age = nowMs - (msg.created_at?.getTime() || nowMs);
-                        this.emitLifecycleEvent(
-                            this.lifecycleProvider.onMessageConsumed,
-                            {
-                                queue_id: queueId,
-                                provider: 'mongodb' as const,
-                                message_type: msg.type,
-                                message_id: msg.id?.toString(),
-                                age_ms: age
-                            }
-                        );
-                    }
-                }
-
-                const result = await processor(`mongodb:${queueId}`, messagesForProcessor);
-
-                await collection.updateMany(
-                    {_id: {$in: messageIds}},
-                    {$set: {status: 'executed', updated_at: new Date()}}
-                );
-
-                logger.info(`Processed ${messages.length} messages from MongoDB queue ${queueId}`);
-                return result;
-            } catch (error) {
-                logger.error(`Error processing messages from MongoDB queue ${queueId}:`, error);
-
-                // Implement retry logic for failed messages
-                for (const message of messages) {
-                    const currentRetries = (message as any).retries || 0;
-
-                    if (currentRetries < DEFAULT_MAX_RETRIES) {
-                        const retryAfter = (message as any).retry_after || DEFAULT_RETRY_AFTER_MS;
-                        await collection.updateOne(
-                            {_id: message._id},
-                            {
-                                $set: {
-                                    status: 'scheduled',
-                                    execute_at: new Date(Date.now() + retryAfter),
-                                    updated_at: new Date()
-                                },
-                                $inc: {retries: 1}
-                            }
-                        );
-                        logger.info(`Message ${message._id} scheduled for retry ${currentRetries + 1}/${DEFAULT_MAX_RETRIES}`);
-                    } else {
-                        await collection.updateOne(
-                            {_id: message._id},
-                            {$set: {status: 'failed', updated_at: new Date()}}
-                        );
-                        logger.warn(`Message ${message._id} exceeded max retries, marked as failed`);
-                    }
-                }
-                throw error;
-            }
-        } catch (error) {
-            logger.error(`Error in batch processing for MongoDB queue ${queueId}:`, error);
-            throw error;
-        } finally {
-            await this.lockManager.release(lockKey);
-        }
+        const ready = {queue_id: queueId, $or: [
+            {status: 'scheduled' as const, execute_at: {$lte: now}},
+            {status: 'processing' as const, delivery_until: {$lte: now}}
+        ]};
+        await collection.updateMany({...ready, expires_at: {$lte: now}}, {$set: {status: 'expired'}});
+        const order = {execute_at: 1, _id: 1} as const;
+        const ids = await collection.find(ready, {projection: {_id: 1}}).sort(order).limit(limit).toArray();
+        if (!ids.length) return;
+        await collection.updateMany({...ready, _id: {$in: ids.map(row => row._id)}},
+            {$set: {status: 'processing', delivery_token: token, delivery_until: deliveryUntil()}, $inc: {delivery_attempt: 1}});
+        const owner = {queue_id: queueId, status: 'processing' as const, delivery_token: token};
+        const rows = await collection.find(owner).sort(order).toArray();
+        const update = async (ids: ObjectId[], patch: Partial<BaseMessage<ObjectId>>) =>
+            (await collection.updateMany({...owner, delivery_until: {$gt: new Date()}, _id: {$in: ids}}, {$set: patch})).matchedCount;
+        if (!rows.length) return;
+        const messages = rows.map(({_id, delivery_token, delivery_until, ...m}) =>
+            ({...m, delivery_id: m.delivery_id ?? String(_id), status: 'scheduled' as const}));
+        for (const message of messages) this.emitLifecycleEvent(this.lifecycleProvider?.onMessageConsumed, {
+            queue_id: queueId, provider: 'mongodb' as const, message_type: message.type,
+            message_id: message.id?.toString(), age_ms: Date.now() - message.created_at.getTime()
+        });
+        await processClaimed(`mongodb:${queueId}`, messages, rows.map(row => row._id), processor, update);
     }
 
     private emitLifecycleEvent<T>(
@@ -339,6 +247,7 @@ export abstract class MongoDBQueue implements IMessageQueue<ObjectId> {
 
     async shutdown(): Promise<void> {
         this.isRunning = false;
+        await Promise.allSettled([...this.active]);
 
         for (const [queueId, interval] of this.processingIntervals.entries()) {
             clearInterval(interval);
@@ -348,4 +257,3 @@ export abstract class MongoDBQueue implements IMessageQueue<ObjectId> {
         logger.info('MongoDB queue shut down');
     }
 }
-

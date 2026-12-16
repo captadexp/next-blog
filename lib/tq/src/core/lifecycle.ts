@@ -42,6 +42,7 @@ export interface TaskTiming {
 }
 
 export interface ITaskLifecycleProvider {
+    onReliabilityEvent?(event: {type: 'claimed' | 'stalled' | 'recovered' | 'quarantined' | 'replayed' | 'retry' | 'dispatch_failed' | 'lease_lost' | 'join_pending'; queue: string; id: string; attempt: number; error?: unknown}): void | Promise<void>;
     /** Called when a task is added to the queue */
     onTaskScheduled?(ctx: TaskContext): void | Promise<void>;
 

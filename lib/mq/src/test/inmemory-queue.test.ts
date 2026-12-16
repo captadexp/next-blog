@@ -1,3 +1,4 @@
+import {acknowledgeAll} from "../core";
 import {describe, expect, it} from "bun:test";
 import type {BaseMessage, IQueueLifecycleProvider, QueueInfo, QueueName} from "../core";
 import {InMemoryQueue} from "../queues";
@@ -26,6 +27,7 @@ describe("simple mq test", () => {
             processorCalled = true;
             consumedMessages.push(...messages);
             // No result needed - MQ just delivers messages
+            return acknowledgeAll(messages);
         });
 
         // Create test messages
@@ -116,6 +118,7 @@ describe("simple mq test", () => {
         const abortController = new AbortController();
         await queue.consumeMessagesStream(queueName, async (id, messages) => {
             // Process messages
+            return acknowledgeAll(messages);
         }, abortController.signal);
 
         // Add messages (should trigger onMessagePublished)

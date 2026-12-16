@@ -34,7 +34,6 @@ export default defineConfig({
 
                 // Workspace dependencies
                 '@supergrowthai/mq',
-                "memoose-js",
                 "ioredis",
 
                 // Node.js builtin modules
@@ -60,6 +59,8 @@ export default defineConfig({
     plugins: [
         dts({
             include: ['src/**/*.ts'],
+            exclude: ['src/test/**'],
+            entryRoot: 'src',
             outDir: 'dist',
             rollupTypes: false,
             copyDtsFiles: true,

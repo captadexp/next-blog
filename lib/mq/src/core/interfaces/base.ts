@@ -14,7 +14,7 @@ export interface MessageMetadata {
 export type BaseMessage<ID = any> = TypedMessage & {
     id?: ID;
     execute_at: Date;
-    status: 'scheduled' | 'processing' | 'executed' | 'failed' | 'expired' | 'ignored';
+    status: 'scheduled' | 'processing' | 'executed' | 'failed' | 'expired' | 'ignored' | 'quarantined' | 'discarded' | 'dispatched' | 'finalizing';
     created_at: Date;
     updated_at: Date;
     queue_id: QueueName;
@@ -24,7 +24,13 @@ export type BaseMessage<ID = any> = TypedMessage & {
     expires_at?: Date;
 
     processing_started_at?: Date;
-    force_store?: boolean;
+
+    delivery_id?: string;
+    delivery_attempt?: number;
+    delivery_token?: string;
+    delivery_until?: Date;
+    dispatch_id?: string;
+    durable?: boolean;
     execution_stats?: Record<string, unknown>;
 
     /** Executor-defined override for Kinesis partition key */
@@ -34,8 +40,23 @@ export type BaseMessage<ID = any> = TypedMessage & {
     metadata?: MessageMetadata;
 };
 
-/**
- * Message processor function type - can optionally return a value
- */
-export type MessageConsumer<ID, R = void> = (queueId: string, messages: BaseMessage<ID>[]) => Promise<R>;
+export type MessageConsumer<ID> = (queueId: string, messages: BaseMessage<ID>[], signal?: AbortSignal) => Promise<BatchOutcome>;
 
+export interface BatchOutcome {
+    acknowledged: string[];
+    retry: string[];
+}
+
+export function acknowledgedIds(outcome: unknown): Set<string> {
+    if (!outcome || typeof outcome !== 'object' || !('acknowledged' in outcome) ||
+        !Array.isArray(outcome.acknowledged) || !('retry' in outcome) || !Array.isArray(outcome.retry)) {
+        throw new Error('Missing explicit batch outcome');
+    }
+    const ack = new Set<string>(outcome.acknowledged);
+    for (const id of outcome.retry) ack.delete(id);
+    return ack;
+}
+
+export function acknowledgeAll(messages: BaseMessage<unknown>[]): BatchOutcome {
+    return {acknowledged: messages.map(message => message.delivery_id!), retry: []};
+}

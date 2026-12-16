@@ -1,6 +1,6 @@
 import {ExecutorActions} from "./base/interfaces";
 import {Logger, LogLevel} from "@supergrowthai/utils";
-import {tId} from "../utils/task-id-gen.js";
+import {executionKey, tId} from "../utils/task-id-gen.js";
 import {CronTask} from "../adapters";
 import type {StartFlowInput, FlowMeta} from "./flow/types.js";
 import type {EntityTaskProjection} from "./entity/IEntityProjectionProvider.js";
@@ -80,6 +80,16 @@ function enrichTaskWithError<ID>(task: CronTask<ID>, error?: Error | string, met
 }
 
 export class Actions<ID = any> implements ExecutorActions<ID> {
+    signal?: AbortSignal;
+    private batch: CronTask<ID>[] = [];
+    private childCount = 0;
+    setBatch(tasks: CronTask<ID>[]) { this.batch = tasks; }
+    successAll() { for (const t of this.batch) this.success(t); }
+    failAll(error?: Error | string) { for (const t of this.batch) this.fail(t, error); }
+    private countChildren(count: number) {
+        if (this.childCount + count > 10000) throw new Error('Child task limit exceeded');
+        this.childCount += count;
+    }
     private readonly taskRunnerId: string;
     private readonly taskContexts = new Map<string, TaskContext<ID>>();
     /** RFC-002: Flow projections accumulated from startFlow calls */
@@ -104,7 +114,7 @@ export class Actions<ID = any> implements ExecutorActions<ID> {
      * Fork execution context for a specific task (for single-task executors)
      */
     forkForTask(task: CronTask<ID>): ExecutorActions<ID> {
-        const taskId = tId(task);
+        const taskId = executionKey(task);
         const parentLogContext = task.metadata?.log_context;
 
         // Initialize context for this task
@@ -117,6 +127,7 @@ export class Actions<ID = any> implements ExecutorActions<ID> {
         // Return a scoped actions object that tracks everything in this context
         return {
             log: taskLog,
+            signal: this.signal,
 
             fail: (t: CronTask<ID>, error?: Error | string, meta?: Record<string, unknown>) => {
                 context.actions.push({
@@ -140,6 +151,7 @@ export class Actions<ID = any> implements ExecutorActions<ID> {
             },
 
             addTasks: (tasks: CronTask<ID>[]) => {
+                this.countChildren(tasks.length);
                 // Merge parent log_context onto child tasks (RFC-005: parent keys as defaults, child wins)
                 const mergedTasks = parentLogContext
                     ? tasks.map(t => ({
@@ -167,7 +179,7 @@ export class Actions<ID = any> implements ExecutorActions<ID> {
 
     // For multi-task executors - they use the root Actions directly (no forking)
     fail(task: CronTask<ID>, error?: Error | string, meta?: Record<string, unknown>): void {
-        const taskId = tId(task);
+        const taskId = executionKey(task);
         let context = this.taskContexts.get(taskId);
         if (!context) {
             context = {task, actions: []};
@@ -185,7 +197,7 @@ export class Actions<ID = any> implements ExecutorActions<ID> {
     }
 
     success(task: CronTask<ID>, result?: unknown): void {
-        const taskId = tId(task);
+        const taskId = executionKey(task);
         let context = this.taskContexts.get(taskId);
         if (!context) {
             context = {task, actions: []};
@@ -198,13 +210,11 @@ export class Actions<ID = any> implements ExecutorActions<ID> {
             task,
             result
         });
-        logger.info(`[${this.taskRunnerId}] Task succeeded: ${taskId} (${task.type})`);
+        logger.debug(`[${this.taskRunnerId}] Task succeeded: ${taskId} (${task.type})`);
     }
 
-    // TODO(P1): Add configurable max child tasks per execution (e.g., 1000).
-    //   A buggy executor can call addTasks() with unbounded entries, all in memory.
-    //   Each child can spawn more children — unbounded amplification risk.
     addTasks(tasks: CronTask<ID>[]): void {
+        this.countChildren(tasks.length);
         // For multi-task mode, store in a batch-specific context
         logger.info(`[${this.taskRunnerId}] Adding ${tasks.length} new tasks`);
 
@@ -222,7 +232,7 @@ export class Actions<ID = any> implements ExecutorActions<ID> {
     }
 
     addIgnoredTask(task: CronTask<ID>): void {
-        const taskId = tId(task);
+        const taskId = executionKey(task);
         this.taskContexts.set(taskId, {task, actions: []});
         logger.warn(`[${this.taskRunnerId}] Task ignored: ${taskId} (${task.type})`);
     }
@@ -276,7 +286,7 @@ export class Actions<ID = any> implements ExecutorActions<ID> {
                 status: 'scheduled' as const,
                 created_at: now,
                 updated_at: now,
-                force_store: true,
+                durable: true,
                 metadata,
                 ...(step.entity ? {entity: step.entity} : {}),
             } as CronTask<ID>;
@@ -302,7 +312,7 @@ export class Actions<ID = any> implements ExecutorActions<ID> {
                 status: 'scheduled' as const,
                 created_at: now,
                 updated_at: now,
-                force_store: true,
+                durable: true,
                 metadata: {
                     flow_meta: timeoutFlowMeta as unknown as Record<string, unknown>,
                     ...(parentLogContext ? {log_context: {...parentLogContext}} : {}),
@@ -396,13 +406,13 @@ export class Actions<ID = any> implements ExecutorActions<ID> {
                     }
                     results.successTasks.push(enrichTaskWithResult(action.task, action.result));
                     // If marking a different task, remove its context
-                    const targetTaskId = tId(action.task);
+                    const targetTaskId = executionKey(action.task);
                     if (targetTaskId !== taskId) {
                         this.taskContexts.delete(targetTaskId);
                     }
                 } else if (action.type === 'fail' && action.task) {
                     results.failedTasks.push(enrichTaskWithError(action.task, action.error, action.meta));
-                    const targetTaskId = tId(action.task);
+                    const targetTaskId = executionKey(action.task);
                     if (targetTaskId !== taskId) {
                         this.taskContexts.delete(targetTaskId);
                     }

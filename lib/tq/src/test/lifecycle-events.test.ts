@@ -1,10 +1,10 @@
+import {ImmediateQueue} from "@supergrowthai/mq";
 import {describe, expect, it, mock} from "bun:test";
 import {TaskRunner} from "../core/TaskRunner.js";
 import {TaskStore} from "../core/TaskStore.js";
 import {TaskQueuesManager} from "../core/TaskQueuesManager.js";
 import {CronTask, InMemoryAdapter} from "../adapters";
 import {getEnvironmentQueueName, InMemoryQueue, QueueName} from "@supergrowthai/mq";
-import {MemoryCacheProvider} from "memoose-js";
 import type {IMultiTaskExecutor, ISingleTaskNonParallel} from "../core/base/interfaces.js";
 import type {IFlowLifecycleProvider, ITaskLifecycleProvider, IWorkerLifecycleProvider} from "../core/lifecycle.js";
 import {InMemoryFlowBarrierProvider} from "../core/flow/InMemoryFlowBarrierProvider.js";
@@ -130,7 +130,6 @@ function createStack(opts?: {
 }) {
     const databaseAdapter = new InMemoryAdapter();
     const messageQueue = new InMemoryQueue();
-    const cacheProvider = new MemoryCacheProvider();
     const taskQueue = new TaskQueuesManager<string>(messageQueue);
     const taskStore = new TaskStore<string>(databaseAdapter);
     const barrierProvider = new InMemoryFlowBarrierProvider();
@@ -145,7 +144,6 @@ function createStack(opts?: {
         messageQueue,
         taskQueue,
         taskStore,
-        cacheProvider,
         generateId: databaseAdapter.generateId.bind(databaseAdapter),
         lifecycleProvider: opts?.lifecycleProvider,
         lifecycleConfig: {include_payload: true},
@@ -159,8 +157,8 @@ function createStack(opts?: {
     const timeoutExecutor: ISingleTaskNonParallel<string, "_flow.timeout"> = {
         multiple: false,
         parallel: false,
-        store_on_failure: true,
-        default_retries: 0,
+
+        retries: 0,
         onTask: async (task, actions) => {
             actions.success(task);
         },
@@ -170,7 +168,6 @@ function createStack(opts?: {
     return {
         databaseAdapter,
         messageQueue,
-        cacheProvider,
         taskQueue,
         taskStore,
         taskRunner,
@@ -189,8 +186,8 @@ describe("Multi-task batch lifecycle events", () => {
 
         const batchExecutor: IMultiTaskExecutor<string, "batch-task"> = {
             multiple: true,
-            store_on_failure: false,
-            default_retries: 0,
+
+            retries: 0,
             onTasks: async (tasks, actions) => {
                 for (const t of tasks) actions.success(t);
             },
@@ -215,8 +212,8 @@ describe("Multi-task batch lifecycle events", () => {
 
         const batchExecutor: IMultiTaskExecutor<string, "batch-task"> = {
             multiple: true,
-            store_on_failure: false,
-            default_retries: 0,
+
+            retries: 0,
             onTasks: async (tasks, actions) => {
                 actions.success(tasks[0]);
                 actions.success(tasks[1]);
@@ -241,8 +238,8 @@ describe("Multi-task batch lifecycle events", () => {
 
         const batchExecutor: IMultiTaskExecutor<string, "batch-task"> = {
             multiple: true,
-            store_on_failure: false,
-            default_retries: 0,
+
+            retries: 0,
             onTasks: async () => {
                 throw new Error("batch crash");
             },
@@ -263,8 +260,8 @@ describe("Multi-task batch lifecycle events", () => {
 
         const batchExecutor: IMultiTaskExecutor<string, "batch-task"> = {
             multiple: true,
-            store_on_failure: false,
-            default_retries: 0,
+
+            retries: 0,
             onTasks: async (tasks, actions) => {
                 for (const t of tasks) actions.success(t);
             },
@@ -278,18 +275,6 @@ describe("Multi-task batch lifecycle events", () => {
     });
 });
 
-// ============ Async Scheduling Lifecycle Events ============
-// TODO: These tests require the async timeout handoff path (AsyncTaskManager mock +
-//   executor with asyncConfig.handoffTimeout) to properly exercise:
-//   - AsyncActions.onScheduled → onTaskScheduled for async-spawned child tasks
-//   - Entity projections written in AsyncActions.scheduleNewTasks for entity-bearing children
-//   - Partition key enrichment via executor.getPartitionKey in AsyncActions.scheduleNewTasks
-//   The sync TaskRunner.run() path does NOT exercise AsyncActions — child tasks are returned
-//   as newTasks and processed by TaskHandler.addTasks (which has its own test coverage).
-
-describe.todo("Async scheduling lifecycle events — requires async timeout handoff path", () => {
-});
-
 // ============ F1-F6: Flow Lifecycle Events ============
 
 describe("Flow lifecycle events", () => {
@@ -301,8 +286,8 @@ describe("Flow lifecycle events", () => {
         const executor: ISingleTaskNonParallel<string, "single-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: false,
-            default_retries: 0,
+
+            retries: 0,
             onTask: async (task, actions) => {
                 actions.startFlow({
                     steps: [
@@ -320,7 +305,7 @@ describe("Flow lifecycle events", () => {
         taskQueue.register(queueName, "single-task", executor);
 
         const stepExecutor: ISingleTaskNonParallel<string, "lc-step-task"> = {
-            multiple: false, parallel: false, store_on_failure: true, default_retries: 0,
+            multiple: false, parallel: false,  retries: 0,
             onTask: async (task, actions) => {
                 actions.success(task);
             },
@@ -471,11 +456,42 @@ describe("Flow lifecycle events", () => {
         expect(result.joinTasks.length).toBe(1);
     });
 
-    // TODO: F6 — Full TaskHandler integration test for flow lifecycle.
-    //   Requires running trigger task through TaskHandler.startConsumingTasks (not just TaskRunner.run)
-    //   to verify onFlowStarted fires via Actions and onFlowCompleted fires via FlowMiddleware
-    //   in a single end-to-end flow through the consume loop.
-    it.todo("F6: Flow lifecycle end-to-end through TaskHandler consume loop", () => {
+    it("F6: Flow lifecycle end-to-end through TaskHandler consume loop", async () => {
+        const messageQueue = new ImmediateQueue<string>();
+        const registry = new TaskQueuesManager(messageQueue);
+        const events: string[] = [];
+        const handler = new TaskHandler({
+            messageQueue, taskQueuesManager: registry, storage: new InMemoryAdapter(),
+            flowBarrierProvider: new InMemoryFlowBarrierProvider(),
+            flowLifecycleProvider: {
+                onFlowStarted() { events.push("started"); },
+                onFlowCompleted() { events.push("completed"); }
+            }
+        });
+        registry.register(queueName, "single-task", {
+            multiple: false, parallel: false,
+            async onTask(task, actions) {
+                actions.startFlow({steps: [{type: "lc-step-task", queue_id: queueName, payload: {data:"x"}}],
+                    config: {join: {type: "lc-join-task", queue_id: queueName}}});
+                actions.success(task);
+            }
+        });
+        registry.register(queueName, "lc-step-task", {
+            multiple: false, parallel: false, async onTask(task, actions) { actions.success(task, 12); }
+        });
+        registry.register(queueName, "lc-join-task", {
+            multiple: false, parallel: false, async onTask(task, actions) {
+                events.push("join:" + task.payload.flow_results.steps[0].result);
+                actions.success(task);
+            }
+        });
+        await handler.startConsumingTasks(queueName);
+        try {
+            await handler.addTasks([makeTask("trigger", "single-task")]);
+            await handler.runSchedulerOnce();
+            await handler.runSchedulerOnce();
+            expect(events).toEqual(["started", "completed", "join:12"]);
+        } finally { await handler.shutdown(); }
     });
 });
 
@@ -525,28 +541,19 @@ function createConsumerStack(opts?: {
 }) {
     const databaseAdapter = new InMemoryAdapter();
     const messageQueue = new InMemoryQueue();
-    const cacheProvider = new MemoryCacheProvider();
     const taskQueue = new TaskQueuesManager<string>(messageQueue);
 
     // Register the queue with the MQ backend so addMessages/consumeMessagesStream work
     messageQueue.register(consumerQueueName);
 
-    const taskHandler = new TaskHandler<string>(
-        messageQueue,
-        taskQueue,
-        databaseAdapter,
-        cacheProvider,
-        undefined,
-        undefined,
-        {
+    const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter,
             workerProvider: opts?.workerProvider,
             lifecycle: {
                 heartbeat_interval_ms: opts?.heartbeat_interval_ms ?? 5000,
             },
-        }
-    );
+        });
 
-    return {databaseAdapter, messageQueue, cacheProvider, taskQueue, taskHandler};
+    return {databaseAdapter, messageQueue, taskQueue, taskHandler};
 }
 
 function makeConsumerTask(
@@ -577,8 +584,8 @@ describe("Consumer Lifecycle Events", () => {
         const executor: ISingleTaskNonParallel<string, "consumer-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: false,
-            default_retries: 0,
+
+            retries: 0,
             onTask: async (task, actions) => {
                 actions.success(task);
             },
@@ -602,7 +609,7 @@ describe("Consumer Lifecycle Events", () => {
         const info = workerProvider.calls.onConsumerStarted[0];
         const expectedConsumerId = `memory:${getEnvironmentQueueName(consumerQueueName)}`;
         expect(info.consumer_id).toBe(expectedConsumerId);
-        expect(info.queue_id).toBe(consumerQueueName);
+        expect(info.queue_id).toBe(getEnvironmentQueueName(consumerQueueName));
         expect(typeof info.worker_id).toBe("string");
         expect(info.started_at).toBeInstanceOf(Date);
     }, 5000);
@@ -614,8 +621,8 @@ describe("Consumer Lifecycle Events", () => {
         const executor: ISingleTaskNonParallel<string, "consumer-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: false,
-            default_retries: 0,
+
+            retries: 0,
             onTask: async (task, actions) => {
                 actions.success(task);
             },
@@ -646,8 +653,8 @@ describe("Consumer Lifecycle Events", () => {
         const executor: ISingleTaskNonParallel<string, "consumer-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: false,
-            default_retries: 0,
+
+            retries: 0,
             onTask: async (task, actions) => {
                 actions.success(task);
             },
@@ -686,8 +693,8 @@ describe("Consumer Lifecycle Events", () => {
         const executor: ISingleTaskNonParallel<string, "consumer-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: false,
-            default_retries: 0,
+
+            retries: 0,
             onTask: async (task, actions) => {
                 actions.success(task);
             },
@@ -723,8 +730,8 @@ describe("Consumer Lifecycle Events", () => {
         const executor: ISingleTaskNonParallel<string, "consumer-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: false,
-            default_retries: 0,
+
+            retries: 0,
             onTask: async (task, actions) => {
                 actions.success(task);
             },

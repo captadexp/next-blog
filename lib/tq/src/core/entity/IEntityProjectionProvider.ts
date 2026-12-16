@@ -75,7 +75,7 @@ export function buildProjection<ID>(
         throw new Error(
             `[TQ/RFC-003] Task with entity (${task.entity.type}:${task.entity.id}) has no task ID. ` +
             `Entity-bearing tasks must have an ID for projection keying. ` +
-            `Set store_on_failure:true, force_store:true, or assign an ID before addTasks().`
+            `Set  durable:true, or assign an ID before addTasks().`
         );
     }
 

@@ -3,48 +3,26 @@ import {getEnvironmentQueueName} from "@supergrowthai/mq";
 
 class TaskStore<ID> {
 
-    constructor(private databaseAdapter: ITaskStorageAdapter<ID>) {
+    constructor(readonly databaseAdapter: ITaskStorageAdapter<ID>) {
     }
 
     /**
      * Adds multiple tasks to the scheduled queue
      */
-    async addTasksToScheduled(tasks: CronTask<ID>[]): Promise<CronTask<ID>[]> {
+    async addTasksToScheduled(tasks: CronTask<ID>[], durable = false): Promise<CronTask<ID>[]> {
         if (!tasks.length) return [];
 
-        const transformedTasks = tasks.map((task) => ({
-            id: task.id,
-            type: task.type,
+        const transformedTasks = tasks.map(task => ({
+            ...task,
             queue_id: getEnvironmentQueueName(task.queue_id),
-            payload: task.payload,
-            execute_at: task.execute_at,
-            expires_at: task.expires_at,
-            status: task.status || 'scheduled' as const,
-            task_group: task.task_group,
-            task_hash: task.task_hash,
-            retries: task.retries || 0,
-            retry_after: task.retry_after,
-            execution_stats: task.execution_stats,
-            created_at: task.created_at || new Date(),
-            updated_at: task.updated_at || new Date(),
-            processing_started_at: task.processing_started_at || new Date(),
-            force_store: task.force_store,
-            metadata: task.metadata,
-            partition_key: task.partition_key,
-            entity: task.entity
-        })) as CronTask<ID>[];
+            status: task.status ?? 'scheduled',
+            created_at: task.created_at ?? new Date(),
+            updated_at: task.updated_at ?? new Date(),
+            processing_started_at: task.processing_started_at ?? new Date(),
+        }));
 
+        if (durable) return this.databaseAdapter.scheduleTasks(transformedTasks);
         return await this.databaseAdapter.addTasksToScheduled(transformedTasks);
-    }
-
-    /**
-     * Gets mature tasks that are ready to be processed
-     * Implements a two-phase approach:
-     * 1. Reset stale processing tasks
-     * 2. Fetch and mark new mature tasks
-     */
-    async getMatureTasks(timestamp: number): Promise<CronTask<ID>[]> {
-        return await this.databaseAdapter.getMatureTasks(timestamp);
     }
 
     /**
@@ -61,10 +39,6 @@ class TaskStore<ID> {
         await this.databaseAdapter.markTasksAsExecuted(tasks);
     }
 
-    /**
-     * Marks tasks as failed — uses upsert to handle store_on_failure tasks
-     * that were never persisted to DB
-     */
     async markTasksAsFailed(tasks: CronTask<ID>[]): Promise<void> {
         const tasksWithStatus = tasks.map(task => ({
             ...task,
@@ -133,10 +107,6 @@ class TaskStore<ID> {
         await this.databaseAdapter.cleanupTasks(twoDaysAgo, now);
     }
 
-    /**
-     * Updates tasks for retry — uses upsert to handle store_on_failure tasks
-     * that were never persisted to DB
-     */
     async updateTasksForRetry(tasks: CronTask<ID>[]): Promise<void> {
         await this.databaseAdapter.upsertTasks(tasks);
     }

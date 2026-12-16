@@ -9,6 +9,7 @@ import type {FlowStepResult} from "./types.js";
 import type {BarrierDecrementResult, IFlowBarrierProvider} from "./IFlowBarrierProvider.js";
 
 interface FlowBarrierState {
+    owner?: string;
     remaining: number;
     status: 'active' | 'aborted' | 'complete';
     results: Map<number, FlowStepResult>;
@@ -29,14 +30,15 @@ export class InMemoryFlowBarrierProvider implements IFlowBarrierProvider {
         });
     }
 
-    async batchDecrementAndCheck(flowId: string, results: FlowStepResult[]): Promise<BarrierDecrementResult> {
+    async batchDecrementAndCheck(flowId: string, results: FlowStepResult[], owner?: string, abort?: boolean): Promise<BarrierDecrementResult> {
         const state = this.barriers.get(flowId);
         if (!state) {
             return {remaining: -1};
         }
 
         // If already aborted or complete, late arrivals get -1
-        if (state.status === 'aborted' || state.status === 'complete') {
+        if (state.status !== 'active') {
+            if (owner && state.owner === owner) return {remaining: 0};
             return {remaining: -1};
         }
 
@@ -51,9 +53,10 @@ export class InMemoryFlowBarrierProvider implements IFlowBarrierProvider {
 
         state.remaining -= actualNew;
 
-        if (state.remaining <= 0) {
+        if (abort || state.remaining <= 0) {
             state.remaining = 0;
-            state.status = 'complete';
+            state.status = abort ? 'aborted' : 'complete';
+            state.owner = owner;
         }
 
         return {remaining: state.remaining};
@@ -65,16 +68,20 @@ export class InMemoryFlowBarrierProvider implements IFlowBarrierProvider {
         return Array.from(state.results.values()).sort((a, b) => a.step_index - b.step_index);
     }
 
-    async markAborted(flowId: string): Promise<boolean> {
+    async markAborted(flowId: string, owner?: string): Promise<boolean> {
         const state = this.barriers.get(flowId);
         if (!state) return false;
 
-        if (state.status === 'aborted') {
-            return false; // Already aborted
-        }
+        if (state.status !== 'active') return !!owner && state.owner === owner;
+        state.owner = owner;
 
         state.status = 'aborted';
         return true;
+    }
+
+    async confirmJoin(flowId: string, owner: string) {
+        const state = this.barriers.get(flowId);
+        if (state?.owner === owner) delete state.owner;
     }
 
     async isComplete(flowId: string): Promise<boolean> {

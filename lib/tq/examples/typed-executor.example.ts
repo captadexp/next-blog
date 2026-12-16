@@ -12,7 +12,6 @@ declare module "@supergrowthai/mq" {
 const journalExecutor: ISingleTaskNonParallel<string, "journal"> = {
     multiple: false,
     parallel: false,
-    store_on_failure: true,
 
     async onTask(task, actions) {
         // task.type is typed as "journal"
@@ -32,7 +31,6 @@ const journalExecutor: ISingleTaskNonParallel<string, "journal"> = {
 const emailExecutor: ISingleTaskNonParallel<string, "email"> = {
     multiple: false,
     parallel: false,
-    store_on_failure: true,
 
     async onTask(task, actions) {
         // task.type is typed as "email"
@@ -53,7 +51,6 @@ const emailExecutor: ISingleTaskNonParallel<string, "email"> = {
 const genericExecutor: ISingleTaskNonParallel<string> = {
     multiple: false,
     parallel: false,
-    store_on_failure: true,
 
     async onTask(task, actions) {
         // task is CronTask<string> - payload type determined at runtime

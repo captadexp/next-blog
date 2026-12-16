@@ -1,8 +1,9 @@
+import {acknowledgeAll, type BaseMessage} from "@supergrowthai/mq";
 import {messageQueue} from './lib/mq.js';
-import {taskHandler} from "./lib/tq.js";
-import {BaseMessage} from "@supergrowthai/mq";
+import {databaseAdapter, taskHandler} from "./lib/tq.js";
 
 async function runExample() {
+    await taskHandler.start();
     console.log('🚀 Starting memory-based TQ/MQ example...');
 
     // Add a simple message to the queue
@@ -26,6 +27,7 @@ async function runExample() {
         for (const msg of messages) {
             console.log(`  - Message ID: ${msg.id}, Payload:`, msg.payload);
         }
+        return acknowledgeAll(messages);
     });
 
     // Add a cron task using the cron adapter
@@ -42,11 +44,23 @@ async function runExample() {
         processing_started_at: new Date()
     }]);
 
-    await Bun.sleep(5000)
-    console.log('✅ Example completed successfully!');
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+        const [task] = await databaseAdapter.getTasksByIds(['cron-1']);
+        if (task.status === 'executed') {
+            console.log('✅ Example completed successfully!');
+            return;
+        }
+        if (task.status === 'quarantined') throw new Error('Scheduled task was quarantined');
+        await Bun.sleep(100);
+    }
+    throw new Error('Scheduled task did not finish');
 }
 
 // Run the example
 runExample()
-    .then(() => process.exit(0))
-    .catch(console.error);
+    .finally(() => taskHandler.shutdown())
+    .catch(error => {
+        console.error(error);
+        process.exitCode = 1;
+    });

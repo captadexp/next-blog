@@ -2,35 +2,37 @@ import {CronTask} from "../../adapters";
 
 const MAX_RETRY_DELAY_MS = 5 * 60 * 1000; // 5 minutes
 
-export interface RetryDecision<ID = any> {
-    action: 'retry' | 'fail';
-    retryTask?: CronTask<ID>;
+export type RetryDecision<ID> =
+    | {action: 'retry'; retryTask: CronTask<ID>}
+    | {action: 'fail'; retryTask?: never};
+
+export function retryPolicy<ID>(task: CronTask<ID>, executor?: {retries?: number; retryDelayMs?: number}) {
+    const {retries = 0, retryDelayMs = 2000} = executor === undefined ? {} : executor;
+    const budget = task.retries == null ? retries : task.retries;
+    const delay = task.retry_after == null ? retryDelayMs : task.retry_after;
+    if (!Number.isSafeInteger(budget) || budget < 0 || !Number.isSafeInteger(delay) || delay < 0) {
+        throw new Error('Invalid retry policy');
+    }
+    return {retries: budget, retry_after: delay};
 }
 
-/**
- * Compute whether a failed task should be retried and produce the retry-ready task.
- *
- * Mirrors the logic in TaskHandler.postProcessTasks() but usable from the async path.
- *
- * @param task       The failed task
- * @param maxRetries Maximum retry attempts for this task type
- * @returns RetryDecision — either { action: 'retry', retryTask } or { action: 'fail' }
- */
 export function computeRetryDecision<ID>(
     task: CronTask<ID>,
     maxRetries: number
 ): RetryDecision<ID> {
-    const retryCount = (task.execution_stats && typeof task.execution_stats.retry_count === 'number')
-        ? task.execution_stats.retry_count
-        : 0;
+    const {retry_count = 0} = {...task.execution_stats};
+    const retryCount = task.attempt_id && task.attempt_count ? task.attempt_count - 1 : retry_count;
+    if (typeof retryCount !== 'number' || !Number.isSafeInteger(retryCount) || retryCount < 0) {
+        throw new Error('Invalid retry count');
+    }
 
     if (retryCount >= maxRetries) {
         return {action: 'fail'};
     }
 
-    const taskRetryAfter = Math.max(task.retry_after || 2000, 0);
-    const calculatedDelay = taskRetryAfter * Math.pow(retryCount + 1, 2);
-    const retryAfter = Math.min(calculatedDelay, MAX_RETRY_DELAY_MS);
+    const {retry_after: base} = retryPolicy(task);
+    const cap = Math.min(MAX_RETRY_DELAY_MS, base * 2 ** Math.min(retryCount, 30));
+    const retryAfter = Math.floor(cap * (0.5 + Math.random() * 0.5));
     const executeAt = Date.now() + retryAfter;
 
     return {
@@ -40,7 +42,7 @@ export function computeRetryDecision<ID>(
             status: 'scheduled' as const,
             execute_at: new Date(executeAt),
             execution_stats: {
-                ...(task.execution_stats || {}),
+                ...task.execution_stats,
                 retry_count: retryCount + 1
             }
         }

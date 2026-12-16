@@ -6,6 +6,8 @@ export * from "./adapters/index.js";
 
 // Core modules
 export {TaskStore} from "./core/TaskStore.js";
+export {MatureTaskScheduler} from "./core/MatureTaskScheduler.js";
+export type {TaskHandlerOptions} from "./core/TaskHandler.js";
 export {TaskHandler} from "./core/TaskHandler.js";
 export {TaskRunner} from "./core/TaskRunner.js";
 export {TaskQueuesManager} from "./core/TaskQueuesManager.js";
@@ -45,3 +47,5 @@ export * from "./utils/task-id-gen.js";
 
 // Reference providers
 export * from "./providers/index.js";
+export * from "./core/locks.js";
+export {migrateV1Tasks} from "./migrate.js";

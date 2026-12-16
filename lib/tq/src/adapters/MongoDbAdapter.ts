@@ -3,7 +3,8 @@ import {ITaskStorageAdapter, TaskStorageLifecycleConfig} from "./ITaskStorageAda
 import {CronTask} from "./types.js";
 import {Logger, LogLevel} from "@supergrowthai/utils";
 import type {ITaskLifecycleProvider} from "../core/lifecycle.js";
-
+import {randomUUID} from 'node:crypto';
+import type {QueueName} from '@supergrowthai/mq';
 const logger = new Logger('MongoDbAdapter', LogLevel.INFO);
 
 const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
@@ -75,26 +76,8 @@ export abstract class MongoDbAdapter implements ITaskStorageAdapter<ObjectId> {
 
         const collection = await this.collection;
 
-        const transformedTasks = tasks.map((task) => ({
-            _id: task.id,
-            type: task.type,
-            payload: task.payload,
-            execute_at: task.execute_at,
-            status: task.status || 'scheduled',
-            retries: task.retries || 0,
-            created_at: task.created_at || new Date(),
-            updated_at: new Date(),
-            queue_id: task.queue_id,
-            processing_started_at: task.processing_started_at || new Date(),
-            expires_at: task.expires_at,
-            task_group: task.task_group,
-            task_hash: task.task_hash,
-            retry_after: task.retry_after,
-            execution_stats: task.execution_stats,
-            force_store: task.force_store,
-            metadata: task.metadata,
-            partition_key: task.partition_key,
-            entity: task.entity
+        const transformedTasks = tasks.map(({id, ...task}) => ({
+            ...task, _id: id ?? this.generateId(), updated_at: new Date()
         }));
 
         try {
@@ -112,48 +95,27 @@ export abstract class MongoDbAdapter implements ITaskStorageAdapter<ObjectId> {
         }
     }
 
-    // TODO(P3): Use findOneAndUpdate for atomic claim instead of find() + update().
-    //   Multiple workers can pick up the same tasks. Dedup via cache is best-effort.
-    async getMatureTasks(timestamp: number): Promise<CronTask<ObjectId>[]> {
-        const collection = await this.collection;
+    async scheduleTasks(tasks: CronTask<ObjectId>[]): Promise<CronTask<ObjectId>[]> {
+        const inserted = await this.addTasksToScheduled(tasks);
+        if (inserted.length !== tasks.length) throw new Error('Some scheduled tasks were not persisted');
+        return inserted;
+    }
 
-        // Phase 1: Reset stale processing tasks
-        const staleTimestamp = Date.now() - TWO_DAYS_MS;
-        await collection.updateMany(
-            {
-                status: 'processing',
-                processing_started_at: {$lt: new Date(staleTimestamp)}
-            },
-            {
-                $set: {status: 'scheduled'}
-            }
-        );
+    async scan(queue: CronTask<ObjectId>['queue_id'], status: CronTask<ObjectId>['status'], limit: number, before?: Date): Promise<CronTask<ObjectId>[]> {
+        const field = status === 'scheduled' ? 'execute_at' : 'lease_until';
+        const rows = await (await this.collection).find({queue_id: queue, status,
+            ...(before ? {[field]: {$lte: before}} : {})}).sort({[field]: 1, _id: 1}).limit(limit).toArray();
+        return rows.map(toPublicTask);
+    }
 
-        // Phase 2: Fetch and mark mature tasks
-        const filter = {
-            status: 'scheduled' as const,
-            execute_at: {$lte: new Date(timestamp)}
-        };
-
-        const tasks = await collection
-            .find(filter)
-            .limit(1000)
-            .toArray();
-
-        if (tasks.length > 0) {
-            const taskIds = tasks.map(t => t._id);
-            await collection.updateMany(
-                {_id: {$in: taskIds}},
-                {
-                    $set: {
-                        status: 'processing',
-                        processing_started_at: new Date()
-                    }
-                }
-            );
-        }
-
-        return tasks.map(toPublicTask);
+    async transition(task: CronTask<ObjectId>, patch: Partial<CronTask<ObjectId>>, guard?: 'live' | 'expired'): Promise<boolean> {
+        if (task.id == null) throw new Error('Missing task identity');
+        const now = new Date();
+        const result = await (await this.collection).updateOne({
+            _id: task.id, status: task.status, revision: task.revision ?? {$exists: false},
+            ...(guard ? {lease_until: guard === 'live' ? {$gt: now} : {$lte: now}} : {})
+        }, {$set: {...patch, updated_at: now}});
+        return result.matchedCount === 1;
     }
 
     async markTasksAsProcessing(tasks: CronTask<ObjectId>[], processingStartedAt: Date): Promise<void> {
@@ -161,7 +123,7 @@ export abstract class MongoDbAdapter implements ITaskStorageAdapter<ObjectId> {
         const taskIds = tasks.map(t => t.id).filter(Boolean) as ObjectId[];
 
         await collection.updateMany(
-            {_id: {$in: taskIds}},
+            {_id: {$in: taskIds}, revision: {$exists: false}, status: {$in: ['scheduled', 'processing']}},
             {
                 $set: {
                     status: 'processing',
@@ -184,7 +146,7 @@ export abstract class MongoDbAdapter implements ITaskStorageAdapter<ObjectId> {
             // Any task carries a result → unified bulkWrite for entire batch (1 round-trip)
             const bulkOps = tasksWithIds.map(t => ({
                 updateOne: {
-                    filter: {_id: t.id!},
+                    filter: {_id: t.id!, revision: {$exists: false}, status: {$in: ['scheduled' as const, 'processing' as const]}},
                     update: {
                         $set: {
                             status: 'executed' as const,
@@ -198,7 +160,7 @@ export abstract class MongoDbAdapter implements ITaskStorageAdapter<ObjectId> {
         } else {
             // No results in batch → single updateMany (1 server op, 1 round-trip)
             await collection.updateMany(
-                {_id: {$in: tasksWithIds.map(t => t.id!)}},
+                {_id: {$in: tasksWithIds.map(t => t.id!)}, revision: {$exists: false}, status: {$in: ['scheduled', 'processing']}},
                 {$set: {status: 'executed', updated_at: now}}
             );
         }
@@ -232,16 +194,7 @@ export abstract class MongoDbAdapter implements ITaskStorageAdapter<ObjectId> {
     async cleanupTasks(orphanedBefore: Date, expiredBefore: Date): Promise<void> {
         const collection = await this.collection;
 
-        // Clean up orphaned tasks
-        await collection.deleteMany({
-            status: 'processing',
-            processing_started_at: {$lt: orphanedBefore}
-        });
-
-        // Clean up expired tasks
-        await collection.deleteMany({
-            expires_at: {$lt: expiredBefore}
-        });
+        await collection.deleteMany({status: {$in: ['executed', 'expired', 'discarded']}, expires_at: {$lt: expiredBefore}});
     }
 
     async updateTasks(updates: Array<{ id: ObjectId; updates: Partial<CronTask<ObjectId>> }>): Promise<void> {
@@ -249,7 +202,7 @@ export abstract class MongoDbAdapter implements ITaskStorageAdapter<ObjectId> {
 
         const bulkOps = updates.map(({id, updates}) => ({
             updateOne: {
-                filter: {_id: id},
+                filter: {_id: id, revision: {$exists:false}},
                 update: {
                     $set: {
                         ...updates,
@@ -270,32 +223,17 @@ export abstract class MongoDbAdapter implements ITaskStorageAdapter<ObjectId> {
         const collection = await this.collection;
         const now = new Date();
 
-        const bulkOps = tasks.map(task => {
-            const id = task.id || this.generateId();
-            const {id: _id, status, execute_at, execution_stats, updated_at, ...rest} = task;
-            return {
-                updateOne: {
-                    filter: {_id: id},
-                    update: {
-                        $set: {
-                            status: task.status,
-                            execute_at: task.execute_at,
-                            execution_stats: task.execution_stats,
-                            updated_at: now
-                        },
-                        $setOnInsert: {
-                            ...rest,
-                            created_at: task.created_at || now,
-                            processing_started_at: task.processing_started_at || now
-                        }
-                    },
-                    upsert: true
-                }
-            };
-        });
-
-        // ordered: false allows remaining ops to continue if one fails
-        await collection.bulkWrite(bulkOps, {ordered: false});
+        const prepared = tasks.map(task => ({...task, id: task.id ?? this.generateId()}));
+        await collection.bulkWrite(prepared.map(task => {
+            const {id, ...stored} = task;
+            return {updateOne: {filter: {_id: id}, update: {$setOnInsert: {...stored, _id: id}}, upsert: true}};
+        }), {ordered: false});
+        await collection.bulkWrite(prepared.map(task => ({
+            updateOne: {
+                filter: {_id: task.id, revision: {$exists: false}, status: {$in: ['scheduled', 'processing']}},
+                update: {$set: {status: task.status, execute_at: task.execute_at, execution_stats: task.execution_stats, updated_at: now}},
+            },
+        })), {ordered: false});
     }
 
     generateId() {

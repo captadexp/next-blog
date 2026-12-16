@@ -1,3 +1,4 @@
+import {decodeBatch, type MalformedSink} from './delivery';
 import {
     GetRecordsCommand,
     GetRecordsCommandOutput,
@@ -14,51 +15,63 @@ import {
     BATCH_RECORD_LIMIT,
     LOCK_RENEWAL_INTERVAL,
     MAX_CONSECUTIVE_ERRORS,
-    PROCESSING_DELAY,
-    PROCESSOR_TIMEOUT_MS
+    PROCESSING_DELAY
 } from "./constants";
 import {transformTask} from "./task-transformer.js";
 import * as NodeUtils from 'node:util';
+import {KinesisReadPacer} from './KinesisReadPacer.js';
 
 const logger = new Logger('ShardConsumer', LogLevel.INFO);
 
-/** Default number of failures from the same checkpoint before advancing past it */
 const POISON_PILL_THRESHOLD = 3;
 
-interface ConsumerConfig {
+export interface ConsumerConfig<ID = unknown> {
     instanceId: string;
     streamId: QueueName;
     shardId: string;
     kinesis: KinesisClient;
     shardLeaser: ShardLeaser;
-    processor: MessageConsumer<unknown, unknown>;
+    processor: MessageConsumer<ID>;
     textDecoder: NodeUtils.TextDecoder;
+    onShardComplete?: () => void;
     onShardLost?: () => void;
     isRunningCheck: () => boolean;
     isShardHeldCheck: (streamId: QueueName, shardId: string) => boolean;
     onCheckpoint?: (shardId: string, checkpoint: string, recordCount: number) => void;
     adaptiveStrategy?: IAdaptiveStrategy;
     onPoisonPill?: (shardId: string, checkpoint: string, recordCount: number) => void;
+    onRepeatedFailure?: (shardId: string, checkpoint: string, recordCount: number) => void;
+    quarantineMalformed?: MalformedSink;
+    minReadIntervalMs?: number;
+    processorTimeoutMs?: number;
+    readPacer?: KinesisReadPacer;
 }
 
 /**
  * Handles consumption from a single Kinesis shard
  */
-export class KinesisShardConsumer {
+export class KinesisShardConsumer<ID = unknown> {
     private shardIterator: string | undefined;
     private renewalTimer: NodeJS.Timeout | null = null;
     private consecutiveErrorCount = 0;
-    private processorTimedOut = false;
+    private readonly ownership = new AbortController();
     private isRenewing = false;
     private isShuttingDown = false;
     private stopped = false;
+    private readonly pacingStop = new AbortController();
+    private readonly readPacer?: KinesisReadPacer;
 
     // Poison pill tracking (K1)
     private lastCheckpoint: string | null = null;
     private checkpointFailureCount = 0;
 
-
-    constructor(private config: ConsumerConfig) {
+    constructor(private config: ConsumerConfig<ID>) {
+        if (config.minReadIntervalMs !== undefined) {
+            const pacer = new KinesisReadPacer(config.minReadIntervalMs);
+            this.readPacer = config.readPacer ?? pacer;
+        } else {
+            this.readPacer = config.readPacer;
+        }
         const {instanceId, streamId, shardId} = config;
     }
 
@@ -67,6 +80,7 @@ export class KinesisShardConsumer {
      */
     stop(): void {
         this.stopped = true;
+        this.pacingStop.abort();
     }
 
     /**
@@ -99,6 +113,7 @@ export class KinesisShardConsumer {
             logger.error(`${logPrefix} Unrecoverable error during consumption:`, error);
         } finally {
             await this.cleanup();
+            await this.config.shardLeaser.releaseLock(shardId);
         }
     }
 
@@ -135,7 +150,7 @@ export class KinesisShardConsumer {
      * Start the lock renewal timer
      */
     private startLockRenewal(): void {
-        const {instanceId, streamId, shardId, shardLeaser, isRunningCheck, isShardHeldCheck} = this.config;
+        const {instanceId, streamId, shardId, shardLeaser, isShardHeldCheck} = this.config;
         const logPrefix = `[${instanceId}] [${streamId}] [${shardId}]`;
 
         // CRITICAL FIX: Prevent timer leak by clearing existing timer
@@ -147,13 +162,11 @@ export class KinesisShardConsumer {
 
         this.renewalTimer = setInterval(async () => {
             // Note: isRenewing check is safe - JS event loop ensures check+set are atomic (no await between them)
-            if (this.isShuttingDown || !isRunningCheck() || !isShardHeldCheck(streamId, shardId) || this.isRenewing) {
+            if (this.isShuttingDown || this.isRenewing || !isShardHeldCheck(streamId, shardId)) {
                 if (this.isShuttingDown) {
                     logger.debug(`${logPrefix} Consumer shutting down, skipping renewal`);
-                } else if (!isRunningCheck()) {
-                    logger.info(`${logPrefix} Instance stopping, skipping renewal`);
                 } else if (!isShardHeldCheck(streamId, shardId)) {
-                    logger.info(`${logPrefix} Shard no longer tracked, skipping renewal`);
+                    this.handleLockRenewalFailure();
                 } else if (this.isRenewing) {
                     logger.debug(`${logPrefix} Lock renewal already in progress, skipping`);
                 }
@@ -169,15 +182,7 @@ export class KinesisShardConsumer {
                         logger.debug(`${logPrefix} Renewing lock (attempt ${attempt + 1})...`);
                         renewed = await shardLeaser.renewLock(shardId);
 
-                        if (renewed) {
-                            logger.debug(`${logPrefix} Lock renewed successfully`);
-                            break;
-                        }
-
-                        if (attempt < KinesisShardConsumer.LOCK_RENEWAL_MAX_RETRIES) {
-                            logger.warn(`${logPrefix} Lock renewal returned false, retrying in ${KinesisShardConsumer.LOCK_RENEWAL_RETRY_DELAY_MS}ms...`);
-                            await new Promise(resolve => setTimeout(resolve, KinesisShardConsumer.LOCK_RENEWAL_RETRY_DELAY_MS));
-                        }
+                        break;
                     } catch (error) {
                         if (attempt < KinesisShardConsumer.LOCK_RENEWAL_MAX_RETRIES) {
                             logger.warn(`${logPrefix} Lock renewal threw error, retrying in ${KinesisShardConsumer.LOCK_RENEWAL_RETRY_DELAY_MS}ms...`, error);
@@ -203,7 +208,18 @@ export class KinesisShardConsumer {
     /**
      * Handle lock renewal failure with graceful degradation
      */
+    private async requireOwnership() {
+        const {streamId, shardId, shardLeaser, isShardHeldCheck} = this.config;
+        if (!isShardHeldCheck(streamId, shardId) || !await shardLeaser.renewLock(shardId).catch(() => false)) {
+            this.handleLockRenewalFailure();
+        }
+        this.ownership.signal.throwIfAborted();
+    }
+
     private handleLockRenewalFailure(): void {
+        if (this.ownership.signal.aborted) return;
+        this.ownership.abort();
+        this.stop();
         const {instanceId, streamId, shardId} = this.config;
         const logPrefix = `[${instanceId}] [${streamId}] [${shardId}]`;
 
@@ -244,7 +260,7 @@ export class KinesisShardConsumer {
 
         const {adaptiveStrategy} = this.config;
 
-        while (isRunningCheck() && this.shardIterator && !this.processorTimedOut && !this.stopped) {
+        while (isRunningCheck() && this.shardIterator && !this.stopped) {
             if (!isShardHeldCheck(streamId, shardId)) {
                 logger.warn(`${logPrefix} Shard no longer tracked as held`);
                 break;
@@ -258,22 +274,33 @@ export class KinesisShardConsumer {
             }
 
             try {
+                if (this.readPacer) {
+                    if (!(await this.readPacer.wait(streamId, shardId, this.pacingStop.signal))) break;
+                    if (!isRunningCheck() || this.stopped || !isShardHeldCheck(streamId, shardId)) break;
+                }
                 const recordsResponse = await this.fetchRecords();
+                if (!recordsResponse.Records) throw new Error('Kinesis did not return records');
 
-                if (!isRunningCheck()) {
+                if (!isRunningCheck() || this.stopped) {
                     logger.info(`${logPrefix} Instance stopping after GetRecords`);
                     break;
                 }
 
                 if (recordsResponse.Records?.length) {
                     await this.processRecordBatch(recordsResponse);
-                } else {
+                } else if (recordsResponse.NextShardIterator) {
                     const delay = adaptiveStrategy?.getProcessingDelay(shardId) ?? PROCESSING_DELAY;
                     logger.debug(`${logPrefix} No records found, pausing ${delay}ms`);
                     await new Promise(resolve => setTimeout(resolve, delay));
                 }
 
                 // Move to next iterator
+                if (!recordsResponse.NextShardIterator) {
+                    if (!isRunningCheck() || this.stopped) break;
+                    await this.requireOwnership();
+                    await shardLeaser.markShardComplete(shardId);
+                    this.config.onShardComplete?.();
+                }
                 this.shardIterator = recordsResponse.NextShardIterator;
 
                 if (!this.shardIterator) {
@@ -287,74 +314,17 @@ export class KinesisShardConsumer {
                 }
 
             } catch (error: any) {
+                if (!isRunningCheck() || this.stopped) break;
                 await this.handleProcessingError(error);
 
-                if (this.processorTimedOut) {
-                    logger.info(`${logPrefix} Processor timed out, breaking loop`);
-                    break;
-                }
+                if (this.consecutiveErrorCount >= MAX_CONSECUTIVE_ERRORS) break;
             }
         }
 
         this.logLoopTermination();
 
-        // CRITICAL FIX: Handle precautionary cleanup with graceful degradation instead of hard exit
-        const exitLogPrefix = `[${instanceId}] [${streamId}] [${shardId}]`;
-
-        if ((!isRunningCheck() || !this.shardIterator || this.processorTimedOut) && typeof shardLeaser.releaseLock === 'function') {
-            logger.warn(`${exitLogPrefix} PRECAUTIONARY CALL: Loop exited. Explicitly attempting to release lock and cleanup.`);
-
-            await this.handleGracefulShardFailure(exitLogPrefix, shardLeaser, shardId);
-        }
     }
 
-    /**
-     * Handle graceful shard failure instead of hard process exit
-     */
-    private async handleGracefulShardFailure(logPrefix: string, shardLeaser: ShardLeaser, shardId: string): Promise<void> {
-        logger.error(`${logPrefix} CRITICAL: Shard consumption failure detected - handling gracefully`);
-
-        // Set shutdown flag to prevent new operations
-        this.isShuttingDown = true;
-
-        // Stop renewal timer immediately
-        this.stopLockRenewal();
-
-        // Attempt to release lock with timeout protection
-        const releasePromise = shardLeaser.releaseLock(shardId)
-            .then(() => {
-                logger.info(`${logPrefix} Successfully released lock during graceful failure`);
-            })
-            .catch((err: any) => {
-                logger.error(`${logPrefix} Error releasing lock during graceful failure:`, err);
-            });
-
-        // Add timeout to prevent hanging
-        const timeoutPromise = new Promise<void>((resolve) => {
-            setTimeout(() => {
-                logger.warn(`${logPrefix} Lock release timed out during graceful failure`);
-                resolve();
-            }, 5000); // 5 second timeout
-        });
-
-        await Promise.race([releasePromise, timeoutPromise]);
-
-        // Notify parent that shard was lost
-        if (this.config.onShardLost) {
-            try {
-                this.config.onShardLost();
-                logger.info(`${logPrefix} Shard lost callback completed`);
-            } catch (callbackErr) {
-                logger.error(`${logPrefix} Error in shard lost callback:`, callbackErr);
-            }
-        }
-
-        logger.warn(`${logPrefix} Graceful shard failure handling completed - consumer will exit`);
-    }
-
-    /**
-     * Fetch records from Kinesis
-     */
     private async fetchRecords(): Promise<GetRecordsCommandOutput> {
         const {kinesis, shardId, adaptiveStrategy} = this.config;
         const logPrefix = `[${this.config.instanceId}] [${this.config.streamId}] [${shardId}]`;
@@ -362,12 +332,9 @@ export class KinesisShardConsumer {
         const limit = adaptiveStrategy?.getBatchSize(shardId) ?? BATCH_RECORD_LIMIT;
         logger.debug(`${logPrefix} Getting records (limit: ${limit})...`);
 
-        return await kinesis.send(
-            new GetRecordsCommand({
-                ShardIterator: this.shardIterator,
-                Limit: limit
-            })
-        );
+        const command = new GetRecordsCommand({ShardIterator: this.shardIterator, Limit: limit});
+        this.readPacer?.markStarted(this.config.streamId, shardId);
+        return await kinesis.send(command);
     }
 
     /**
@@ -377,20 +344,9 @@ export class KinesisShardConsumer {
         const {instanceId, streamId, shardId, processor, textDecoder, shardLeaser, adaptiveStrategy} = this.config;
         const logPrefix = `[${instanceId}] [${streamId}] [${shardId}]`;
 
-        this.consecutiveErrorCount = 0; // Reset on successful fetch
-
-        const messages = recordsResponse.Records!
-            .map((record) => {
-                try {
-                    return transformTask(EJSON.parse(textDecoder.decode(record.Data)));
-                } catch (error) {
-                    logger.error(`${logPrefix} Error parsing record (Seq: ${record.SequenceNumber}):`, error);
-                    return null;
-                }
-            })
-            .filter((task): task is NonNullable<typeof task> => task !== null);
-
-        if (messages.length > 0) {
+        const batch = await decodeBatch<ID>(`${streamId}:${shardId}`, recordsResponse.Records!, this.config.quarantineMalformed);
+        const {messages} = batch;
+        if (recordsResponse.Records!.length > 0) {
             const taskTypes = [...new Set(messages.map(m => m.type))];
             const batchStartTime = Date.now();
             logger.info(`${logPrefix} Processing ${messages.length} messages`);
@@ -405,15 +361,10 @@ export class KinesisShardConsumer {
             }
 
             if (this.checkpointFailureCount >= POISON_PILL_THRESHOLD) {
-                logger.error(`${logPrefix} POISON PILL DETECTED: checkpoint ${currentCheckpoint} failed ${this.checkpointFailureCount} times, advancing past batch`);
+                logger.error(`${logPrefix} POISON PILL DETECTED: checkpoint ${currentCheckpoint} failed ${this.checkpointFailureCount} times`);
 
-                // Advance checkpoint past this batch
                 const lastSequence = recordsResponse.Records![recordsResponse.Records!.length - 1].SequenceNumber;
-                if (lastSequence) {
-                    await shardLeaser.setCheckpoint(shardId, lastSequence);
-                    this.config.onCheckpoint?.(shardId, lastSequence, messages.length);
-                    this.config.onPoisonPill?.(shardId, lastSequence, messages.length);
-                }
+                if (lastSequence) this.config.onRepeatedFailure?.(shardId, lastSequence, messages.length);
 
                 // Notify adaptive strategy
                 adaptiveStrategy?.recordBatchResult({
@@ -428,39 +379,45 @@ export class KinesisShardConsumer {
                     poisonPill: true,
                 });
 
-                // Reset tracking
                 this.checkpointFailureCount = 0;
-                this.lastCheckpoint = null;
-                return;
             }
 
             try {
-                // TODO(K4): Pass AbortSignal to processor and abort it on timeout.
-                //   Currently Promise.race abandons the timeout but the processor keeps running
-                //   in background — holding DB connections, task locks (30min TTL in TaskRunner),
-                //   and potentially writing stale results. Create an AbortController, pass its
-                //   signal to the processor, and call .abort() on timeout.
-                //   Severity: HIGH. Requires processor contract change (breaking).
-                logger.debug(`${logPrefix} Calling processor function...`);
-
-                await Promise.race([
-                    processor(`${streamId}:${shardId}`, messages),
-                    new Promise((_, reject) =>
-                        setTimeout(
-                            () => reject(new Error(`Processor timed out after ${PROCESSOR_TIMEOUT_MS}ms`)),
-                            PROCESSOR_TIMEOUT_MS
-                        )
-                    )
-                ]);
+                await this.requireOwnership();
+                if (this.stopped || !this.config.isRunningCheck()) return;
+                const {processorTimeoutMs} = this.config;
+                const cancellation = new AbortController();
+                const signal = AbortSignal.any([this.ownership.signal, cancellation.signal]);
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                if (processorTimeoutMs !== undefined) {
+                    timer = setTimeout(() => {
+                        this.stop();
+                        cancellation.abort(new Error('Kinesis processor deadline exceeded'));
+                    }, processorTimeoutMs);
+                }
+                let count: number;
+                try {
+                    const outcome = messages.length ? await processor(`${streamId}:${shardId}`, messages, signal) : undefined;
+                    signal.throwIfAborted();
+                    count = batch.prefix(outcome);
+                } finally {
+                    if (timer) clearTimeout(timer);
+                }
 
                 logger.debug(`${logPrefix} Processor function returned`);
 
-                // Update checkpoint
-                const lastSequence = recordsResponse.Records![recordsResponse.Records!.length - 1].SequenceNumber;
+                const lastSequence = recordsResponse.Records![count - 1]?.SequenceNumber;
+                if (!lastSequence) throw new Error('Record batch has no final sequence number');
                 if (lastSequence) {
+                    await this.requireOwnership();
                     logger.debug(`${logPrefix} Setting checkpoint to ${lastSequence}`);
                     await shardLeaser.setCheckpoint(shardId, lastSequence);
-                    this.config.onCheckpoint?.(shardId, lastSequence, messages.length);
+                    this.config.onCheckpoint?.(shardId, lastSequence, count);
+                    if (count < recordsResponse.Records!.length) {
+                        await this.initializeIterator();
+                        throw new Error("Incomplete batch");
+                    }
+                    this.consecutiveErrorCount = 0;
                 }
 
                 // Reset poison pill tracking on success
@@ -482,7 +439,6 @@ export class KinesisShardConsumer {
 
             } catch (processorError: any) {
                 logger.error(`${logPrefix} Error during task processing:`, processorError);
-                this.consecutiveErrorCount++;
 
                 // Notify adaptive strategy of failure
                 adaptiveStrategy?.recordBatchResult({
@@ -497,10 +453,7 @@ export class KinesisShardConsumer {
                     poisonPill: false,
                 });
 
-                if (processorError.message?.includes('timed out')) {
-                    logger.error(`${logPrefix} PROCESSOR TIMED OUT`);
-                    this.processorTimedOut = true;
-                }
+                throw processorError;
             }
         }
     }
@@ -582,9 +535,7 @@ export class KinesisShardConsumer {
 
         logger.info(`${logPrefix} Main processing loop terminated`);
 
-        if (this.processorTimedOut) {
-            logger.warn(`${logPrefix} Reason: Processor timed out`);
-        } else if (!isRunningCheck()) {
+        if (!isRunningCheck()) {
             logger.info(`${logPrefix} Reason: Instance stopping`);
         } else if (!this.shardIterator) {
             logger.info(`${logPrefix} Reason: Iterator became null/undefined`);

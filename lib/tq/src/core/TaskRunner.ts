@@ -1,14 +1,11 @@
 import chunk from "lodash/chunk";
 import {Logger, LogLevel} from "@supergrowthai/utils/server";
-import {tId} from "../utils/task-id-gen.js";
-import {DisposableLockBatch} from "../utils/disposable-lock.js";
+import {executionKey, tId} from "../utils/task-id-gen.js";
 import {TaskType} from "../types.js";
 import {ActionResults, Actions} from "./Actions.js";
 import {AsyncActions} from "./async/AsyncActions.js";
 import {CronTask} from "../adapters";
 import {IMessageQueue} from "@supergrowthai/mq";
-import {CacheProvider} from "memoose-js";
-import {LockManager} from "@supergrowthai/utils";
 import {TaskQueuesManager} from "./TaskQueuesManager";
 import {TaskStore} from "./TaskStore";
 import {IAsyncTaskManager} from "./async/async-task-manager";
@@ -30,7 +27,6 @@ export interface TaskRunnerOptions<ID> {
     messageQueue: IMessageQueue<ID>;
     taskQueue: TaskQueuesManager<ID>;
     taskStore: TaskStore<ID>;
-    cacheProvider: CacheProvider<any>;
     generateId: () => ID;
     lifecycleProvider?: ITaskLifecycleProvider;
     lifecycleConfig?: TaskHandlerLifecycleConfig;
@@ -44,7 +40,7 @@ export interface TaskRunnerOptions<ID> {
 
 export class TaskRunner<ID> {
     private readonly logger: Logger;
-    private lockManager: LockManager;
+
     private readonly taskStartTimes = new Map<string, number>();
 
     private messageQueue: IMessageQueue<ID>;
@@ -64,7 +60,6 @@ export class TaskRunner<ID> {
             messageQueue,
             taskQueue,
             taskStore,
-            cacheProvider,
             generateId,
             lifecycleProvider,
             lifecycleConfig,
@@ -88,10 +83,6 @@ export class TaskRunner<ID> {
         this.workerId = workerId;
 
         this.logger = new Logger('TaskRunner', LogLevel.INFO);
-        this.lockManager = new LockManager(cacheProvider, {
-            prefix: "task_lock_",
-            defaultTimeout: 30 * 60
-        });
     }
 
     // ============ Log Context Helpers (RFC-005) ============
@@ -136,35 +127,15 @@ export class TaskRunner<ID> {
             return {successTasks: [], failedTasks: [], newTasks: [], ignoredTasks: [], asyncTasks: [], flowProjections: []};
         }
 
-        const tasks = await this.lockManager.filterLocked(tasksRaw, tId);
-
-        this.logger.info(`[${taskRunnerId}] Found ${tasks.length} not locked tasks to process`);
-
-        // Use DisposableLockBatch with await using for automatic lock cleanup
-        // This ensures locks are ALWAYS released, even on exceptions or early returns
-            await using locks = new DisposableLockBatch(
-                this.lockManager,
-                (lockId, err) => this.logger.error(`[${taskRunnerId}] Failed to release lock ${lockId}:`, err)
-            );
-
+        const tasks = tasksRaw;
+        const groups = new Map<string, {type: TaskType, tasks: CronTask<ID>[]}>();
         for (const task of tasks) {
-            await locks.acquire(tId(task));
+            const key = JSON.stringify([task.queue_id, task.type]);
+            const group = groups.get(key) ?? {type: task.type, tasks: [] as CronTask<ID>[]};
+            group.tasks.push(task);
+            groups.set(key, group);
         }
-
-        const groupedTasksObject = tasks
-            .reduce((acc: Record<TaskType, CronTask<ID>[]>, task) => {
-                acc[task.type] = acc[task.type] || [];
-                acc[task.type].push(task);
-                return acc;
-            }, {} as Record<TaskType, CronTask<ID>[]>);
-
-        const groupedTasksArray = (Object.keys(groupedTasksObject) as unknown as TaskType[]).reduce((acc: {
-            type: TaskType,
-            tasks: CronTask<ID>[]
-        }[], type: TaskType) => {
-            acc.push({type, tasks: groupedTasksObject[type]})
-            return acc;
-        }, [] as { type: TaskType, tasks: CronTask<ID>[] }[]);
+        const groupedTasksArray = [...groups.values()];
 
         this.logger.info(`[${taskRunnerId}] Task groups: ${groupedTasksArray.map(g => `${g.type}: ${g.tasks.length}`).join(', ')}`);
 
@@ -182,8 +153,8 @@ export class TaskRunner<ID> {
         }
 
         const actions = new Actions<ID>(taskRunnerId, this.flowLifecycleProvider, this.workerId);
+        actions.signal = abortSignal;
         const asyncTasks: AsyncTask<ID>[] = [];
-        const processedTaskIds = new Set<string>();
 
         for (let i = 0; i < groupedTasksArray.length; i++) {
             if (abortSignal?.aborted) {
@@ -209,27 +180,12 @@ export class TaskRunner<ID> {
                 continue;
             }
 
-            if (executor.asyncConfig?.handoffTimeout && asyncTaskManager && !asyncTaskManager.canAcceptTask()) {
-                this.logger.warn(`[${taskRunnerId}] Async queue full, rescheduling ${taskGroup.tasks.length} ${taskGroup.type} tasks for 3 min later`);
-
-                const rescheduledTasks = taskGroup.tasks.map(task => ({
-                    ...task,
-                    execute_at: new Date(Date.now() + 180000),
-                    status: 'scheduled' as const
-                }));
-
-                await this.taskStore.updateTasksForRetry(rescheduledTasks);
-                continue;
-            }
-
-            // Track that we're processing this task group
-            taskGroup.tasks.forEach(task => processedTaskIds.add(tId(task)));
-
             this.logger.info(`[${taskRunnerId}] Processing ${taskGroup.tasks.length} tasks of type: ${taskGroup.type}`);
 
             if (executor.multiple) {
                 const batchStore = this.buildBatchLogStore(taskGroup.tasks, this.workerId);
-                const batchTaskContexts = taskGroup.tasks.map(t => this.buildTaskContext(t, this.workerId, taskRunnerId));
+                actions.setBatch(taskGroup.tasks);
+                const batchTaskContexts = this.lifecycleProvider ? taskGroup.tasks.map(t => this.buildTaskContext(t, this.workerId, taskRunnerId)) : [];
                 const batchStartedAt = Date.now();
 
                 // Emit onTaskBatchStarted
@@ -249,7 +205,7 @@ export class TaskRunner<ID> {
                     executor.onTasks(taskGroup.tasks as any[], actions).catch(err => {
                         this.logger.error(`[${taskRunnerId}] executor.onTasks failed: ${err}`);
                         for (const task of taskGroup.tasks) {
-                            if (actions.getTaskResultStatus(tId(task)) === 'pending') {
+                            if (actions.getTaskResultStatus(executionKey(task)) === 'pending') {
                                 actions.fail(task, err instanceof Error ? err : new Error(String(err)));
                             }
                         }
@@ -260,10 +216,10 @@ export class TaskRunner<ID> {
                 const succeeded: string[] = [];
                 const failed: string[] = [];
                 for (const task of taskGroup.tasks) {
-                    const status = actions.getTaskResultStatus(tId(task));
+                    const status = actions.getTaskResultStatus(executionKey(task));
                     if (status === 'success') succeeded.push(tId(task));
                     else if (status === 'fail') failed.push(tId(task));
-                    else failed.push(tId(task)); // pending = no explicit call = treat as failed
+                    else { actions.fail(task, "Missing executor outcome"); failed.push(tId(task)); }
                 }
 
                 this.emitLifecycleEvent(
@@ -284,6 +240,7 @@ export class TaskRunner<ID> {
                     const chunks = chunk(taskGroup.tasks, executor.chunkSize) as CronTask<ID>[][];
                     this.logger.info(`[${taskRunnerId}] Processing in parallel chunks of ${executor.chunkSize}`);
                     for (const taskChunk of chunks) {
+                        if (abortSignal?.aborted) break;
                         // Emit onTaskStarted for all tasks in chunk
                         for (const task of taskChunk) {
                             this.emitTaskStarted(task, this.workerId, taskRunnerId);
@@ -297,7 +254,7 @@ export class TaskRunner<ID> {
                             chunkPromises.push(runWithLogContext(logStore, () =>
                                 executor.onTask(task, taskActions).catch(err => {
                                     this.logger.error(`[${taskRunnerId}] executor.onTask failed: ${err}`);
-                                    if (actions.getTaskResultStatus(tId(task)) === 'pending') {
+                                    if (actions.getTaskResultStatus(executionKey(task)) === 'pending') {
                                         actions.fail(task, err instanceof Error ? err : new Error(String(err)));
                                     }
                                 })
@@ -307,21 +264,22 @@ export class TaskRunner<ID> {
 
                         // Emit completion events for all tasks in chunk
                         for (const task of taskChunk) {
-                            const resultStatus = actions.getTaskResultStatus(tId(task));
+                            const resultStatus = actions.getTaskResultStatus(executionKey(task));
                             if (resultStatus === 'success') {
-                                this.emitTaskCompleted(task, this.workerId, actions.getTaskResult(tId(task)), taskRunnerId);
+                                this.emitTaskCompleted(task, this.workerId, actions.getTaskResult(executionKey(task)), taskRunnerId);
                             } else if (resultStatus === 'fail') {
                                 const retryCount = (task.execution_stats?.retry_count as number) || 0;
-                                const maxRetries = task.retries ?? executor.default_retries ?? 0;
+                                const maxRetries = task.retries ?? executor.retries ?? 0;
                                 const willRetry = retryCount < maxRetries;
                                 this.emitTaskFailed(task, this.workerId, new Error('Task failed'), willRetry, undefined, taskRunnerId);
                             }
                         }
                     }
                 } else {
-                    const timeoutMs = executor.asyncConfig?.handoffTimeout;
+                    const timeoutMs = asyncTaskManager && executor.asyncConfig?.handoffTimeout;
 
                     for (let j = 0; j < taskGroup.tasks.length; j++) {
+                        if (abortSignal?.aborted) break;
                         const task = taskGroup.tasks[j];
 
                         if (!timeoutMs) {
@@ -333,19 +291,19 @@ export class TaskRunner<ID> {
                             await runWithLogContext(logStore, () =>
                                 executor.onTask(task, taskActions).catch(err => {
                                     this.logger.error(`[${taskRunnerId}] executor.onTask failed: ${err}`);
-                                    if (actions.getTaskResultStatus(tId(task)) === 'pending') {
+                                    if (actions.getTaskResultStatus(executionKey(task)) === 'pending') {
                                         actions.fail(task, err instanceof Error ? err : new Error(String(err)));
                                     }
                                 })
                             );
 
                             // Emit completion event based on result
-                            const resultStatus = actions.getTaskResultStatus(tId(task));
+                            const resultStatus = actions.getTaskResultStatus(executionKey(task));
                             if (resultStatus === 'success') {
-                                this.emitTaskCompleted(task, this.workerId, actions.getTaskResult(tId(task)), taskRunnerId);
+                                this.emitTaskCompleted(task, this.workerId, actions.getTaskResult(executionKey(task)), taskRunnerId);
                             } else if (resultStatus === 'fail') {
                                 const retryCount = (task.execution_stats?.retry_count as number) || 0;
-                                const maxRetries = task.retries ?? executor.default_retries ?? 0;
+                                const maxRetries = task.retries ?? executor.retries ?? 0;
                                 const willRetry = retryCount < maxRetries;
                                 this.emitTaskFailed(task, this.workerId, new Error('Task failed'), willRetry, undefined, taskRunnerId);
                             }
@@ -362,7 +320,7 @@ export class TaskRunner<ID> {
                             const taskPromise = runWithLogContext(logStore, () =>
                                 executor.onTask(task, taskActions).catch(err => {
                                     this.logger.error(`[${taskRunnerId}] executor.onTask failed: ${err}`);
-                                    if (actions.getTaskResultStatus(tId(task)) === 'pending') {
+                                    if (actions.getTaskResultStatus(executionKey(task)) === 'pending') {
                                         actions.fail(task, err instanceof Error ? err : new Error(String(err)));
                                     }
                                 })
@@ -389,12 +347,12 @@ export class TaskRunner<ID> {
 
                             if (result !== '~~~timeout') {
                                 // Task completed before timeout - emit lifecycle event
-                                const resultStatus = actions.getTaskResultStatus(tId(task));
+                                const resultStatus = actions.getTaskResultStatus(executionKey(task));
                                 if (resultStatus === 'success') {
-                                    this.emitTaskCompleted(task, this.workerId, actions.getTaskResult(tId(task)), taskRunnerId);
+                                    this.emitTaskCompleted(task, this.workerId, actions.getTaskResult(executionKey(task)), taskRunnerId);
                                 } else if (resultStatus === 'fail') {
                                     const retryCount = (task.execution_stats?.retry_count as number) || 0;
-                                    const maxRetries = task.retries ?? executor.default_retries ?? 0;
+                                    const maxRetries = task.retries ?? executor.retries ?? 0;
                                     const willRetry = retryCount < maxRetries;
                                     this.emitTaskFailed(task, this.workerId, new Error('Task failed'), willRetry, undefined, taskRunnerId);
                                 }
@@ -451,12 +409,11 @@ export class TaskRunner<ID> {
             }
         }
 
-        const asyncTaskIds = asyncTasks.map(at => tId(at.task));
+        const asyncTaskIds = asyncTasks.map(at => executionKey(at.task));
         const results = actions.extractSyncResults(asyncTaskIds);
 
         this.logger.info(`[${taskRunnerId}] Completing run - Success: ${results.successTasks.length}, Failed: ${results.failedTasks.length}, New: ${results.newTasks.length}, Async: ${asyncTasks.length}, Ignored: ${results.ignoredTasks.length}`);
 
-        // Locks are automatically released by DisposableLockBatch via await using
         return {...results, asyncTasks};
     }
 
@@ -483,7 +440,7 @@ export class TaskRunner<ID> {
             ? task.execution_stats.retry_count
             : 0;
         const executor = this.taskQueue.getExecutor(task.queue_id, task.type);
-        const maxRetries = task.retries ?? executor?.default_retries ?? 0;
+        const maxRetries = task.retries ?? executor?.retries ?? 0;
         const payload = task.payload as Record<string, unknown>;
 
         return {
@@ -503,7 +460,7 @@ export class TaskRunner<ID> {
 
     private emitTaskStarted(task: CronTask<ID>, workerId: string, consumerId?: string): void {
         const startedAt = Date.now();
-        this.taskStartTimes.set(tId(task), startedAt);
+        this.taskStartTimes.set(executionKey(task), startedAt);
 
         if (this.lifecycleProvider?.onTaskStarted) {
             const ctx = this.buildTaskContext(task, workerId, consumerId);
@@ -521,8 +478,8 @@ export class TaskRunner<ID> {
 
     private emitTaskCompleted(task: CronTask<ID>, workerId: string, result?: unknown, consumerId?: string): void {
         const completedAt = Date.now();
-        const startedAt = this.taskStartTimes.get(tId(task)) || completedAt;
-        this.taskStartTimes.delete(tId(task));
+        const startedAt = this.taskStartTimes.get(executionKey(task)) || completedAt;
+        this.taskStartTimes.delete(executionKey(task));
 
         if (this.lifecycleProvider?.onTaskCompleted) {
             const ctx = this.buildTaskContext(task, workerId, consumerId);
@@ -540,8 +497,8 @@ export class TaskRunner<ID> {
 
     private emitTaskFailed(task: CronTask<ID>, workerId: string, error: Error, willRetry: boolean, nextAttemptAt?: Date, consumerId?: string): void {
         const completedAt = Date.now();
-        const startedAt = this.taskStartTimes.get(tId(task)) || completedAt;
-        this.taskStartTimes.delete(tId(task));
+        const startedAt = this.taskStartTimes.get(executionKey(task)) || completedAt;
+        this.taskStartTimes.delete(executionKey(task));
 
         if (this.lifecycleProvider?.onTaskFailed) {
             const ctx = this.buildTaskContext(task, workerId, consumerId);

@@ -14,6 +14,7 @@ import type {IFlowLifecycleProvider, FlowContext} from "../lifecycle.js";
 import type {QueueName} from "@supergrowthai/mq";
 
 export interface FlowPostProcessInput<ID> {
+    owner?: string;
     successTasks: CronTask<ID>[];
     failedTasks: CronTask<ID>[];
 }
@@ -35,7 +36,7 @@ function getFlowMetaRequired(task: CronTask<any>): FlowMeta {
 
 export class FlowMiddleware<ID> {
     constructor(
-        private readonly barrierProvider: IFlowBarrierProvider,
+        readonly barrierProvider: IFlowBarrierProvider,
         private readonly generateId: () => ID,
         private readonly flowLifecycleProvider?: IFlowLifecycleProvider,
         private readonly workerId: string = '',
@@ -143,7 +144,7 @@ export class FlowMiddleware<ID> {
             if (isComplete) continue; // No-op: flow already done
 
             // Flow not complete — abort and dispatch join with partial results
-            const isFirstAbort = await this.barrierProvider.markAborted(flowId);
+            const isFirstAbort = await this.barrierProvider.markAborted(flowId, input.owner);
             if (!isFirstAbort) continue; // Already aborted by step failure — no duplicate join
             const partialResults = await this.barrierProvider.getStepResults(flowId);
 
@@ -206,11 +207,9 @@ export class FlowMiddleware<ID> {
                 const hasFailure = entries.some(e => !e.isSuccess);
 
                 if (hasFailure) {
-                    const isFirstAbort = await this.barrierProvider.markAborted(flowId);
-                    if (isFirstAbort) {
-                        // Record results for the steps we have, then dispatch join
-                        const stepResults = this.buildStepResults(entries);
-                        await this.barrierProvider.batchDecrementAndCheck(flowId, stepResults);
+                    const stepResults = this.buildStepResults(entries);
+                    const decision = await this.barrierProvider.batchDecrementAndCheck(flowId, stepResults, input.owner, true);
+                    if (decision.remaining === 0) {
                         const allResults = await this.barrierProvider.getStepResults(flowId);
 
                         const flowResults: FlowResults = {
@@ -263,7 +262,7 @@ export class FlowMiddleware<ID> {
 
             // Normal path: record results and check barrier
             const stepResults = this.buildStepResults(entries);
-            const {remaining} = await this.barrierProvider.batchDecrementAndCheck(flowId, stepResults);
+            const {remaining} = await this.barrierProvider.batchDecrementAndCheck(flowId, stepResults, input.owner);
 
             if (remaining === 0) {
                 // Barrier met — dispatch join task
@@ -330,7 +329,7 @@ export class FlowMiddleware<ID> {
             status: 'scheduled',
             created_at: now,
             updated_at: now,
-            force_store: true,
+            durable: true,
             metadata: {
                 flow_meta: joinFlowMeta as unknown as Record<string, unknown>,
             },

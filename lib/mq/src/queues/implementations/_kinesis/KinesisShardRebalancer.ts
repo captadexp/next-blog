@@ -1,16 +1,18 @@
+import type {MalformedSink} from './delivery';
 import {ShardLeaser} from '../../../shard';
 import {KinesisShardManager} from './KinesisShardManager.js';
-import {KinesisShardConsumer} from './KinesisShardConsumer.js';
+import {KinesisShardConsumer, type ConsumerConfig} from './KinesisShardConsumer.js';
 import {KinesisClient} from '@aws-sdk/client-kinesis';
 import {Logger, LogLevel} from "@supergrowthai/utils";
 import {MessageConsumer, QueueName} from '../../../core';
 import type {IAdaptiveStrategy} from '../../../core/interfaces/adaptive-strategy.js';
 import {REBALANCE_INTERVAL} from "./constants.js";
 import * as NodeUtils from 'node:util';
+import {KinesisReadPacer} from './KinesisReadPacer.js';
 
 const logger = new Logger('ShardRebalancer', LogLevel.INFO);
 
-interface RebalancerConfig {
+export interface RebalancerConfig<ID = unknown> {
     instanceId: string;
     kinesis: KinesisClient;
     textDecoder: NodeUtils.TextDecoder;
@@ -19,20 +21,39 @@ interface RebalancerConfig {
     onShardLost: (streamId: QueueName, shardId: string) => void;
     onShardConnected?: (streamId: QueueName, shardId: string) => void;
     onShardDisconnected?: (streamId: QueueName, shardId: string, reason: 'rebalance' | 'error' | 'shutdown') => void;
+    onShardComplete?: (stream: QueueName, shard: string) => void;
     onCheckpoint?: (streamId: QueueName, shardId: string, checkpoint: string, recordCount: number) => void;
     adaptiveStrategy?: IAdaptiveStrategy;
     onPoisonPill?: (streamId: QueueName, shardId: string, checkpoint: string, recordCount: number) => void;
+    onRepeatedFailure?: (streamId: QueueName, shardId: string, checkpoint: string, recordCount: number) => void;
+    shardManager?: KinesisShardManager;
+    createConsumer?: (config: ConsumerConfig<ID>) => KinesisShardConsumer<ID>;
+    waitForParents?: boolean;
+    processorTimeoutMs?: number;
+
+    quarantineMalformed?: MalformedSink;
+    minReadIntervalMs?: number;
+    readPacer?: KinesisReadPacer;
 }
 
 /**
  * Orchestrates shard rebalancing across instances
  */
-export class KinesisShardRebalancer {
+export class KinesisShardRebalancer<ID = unknown> {
     private shardManager: KinesisShardManager;
-    private activeConsumers: Map<string, KinesisShardConsumer> = new Map();
+    private activeConsumers: Map<string, KinesisShardConsumer<ID>> = new Map();
+    private activeTasks = new Map<string, Promise<void>>();
+    private activeCycles = new Set<Promise<void>>();
+    private readonly readPacer?: KinesisReadPacer;
 
-    constructor(private config: RebalancerConfig) {
-        this.shardManager = new KinesisShardManager(config.kinesis, config.instanceId);
+    constructor(private config: RebalancerConfig<ID>) {
+        this.shardManager = config.shardManager ?? new KinesisShardManager(config.kinesis, config.instanceId);
+        if (config.minReadIntervalMs !== undefined) {
+            const pacer = new KinesisReadPacer(config.minReadIntervalMs);
+            this.readPacer = config.readPacer ?? pacer;
+        } else {
+            this.readPacer = config.readPacer;
+        }
     }
 
     /**
@@ -41,7 +62,7 @@ export class KinesisShardRebalancer {
     async startRebalancing(
         streamId: QueueName,
         shardLeaser: ShardLeaser,
-        processor: MessageConsumer<any, any>,
+        processor: MessageConsumer<ID>,
         heldShardsByStream: Map<QueueName, Set<string>>
     ): Promise<void> {
         const {instanceId, isRunningCheck} = this.config;
@@ -51,13 +72,19 @@ export class KinesisShardRebalancer {
             try {
                 logger.debug(`[${instanceId}] [${streamId}] Starting rebalance cycle`);
 
-                await this.performRebalanceCycle(
+                const cycle = this.performRebalanceCycle(
                     streamId,
                     shardLeaser,
                     processor,
                     currentShardIdsInLoop,
                     heldShardsByStream
                 );
+                this.activeCycles.add(cycle);
+                try {
+                    await cycle;
+                } finally {
+                    this.activeCycles.delete(cycle);
+                }
 
                 logger.debug(`[${instanceId}] [${streamId}] Rebalance cycle ended. Actively tracked shards: ${Array.from(heldShardsByStream.get(streamId) || []).join(', ')}`);
 
@@ -76,7 +103,7 @@ export class KinesisShardRebalancer {
     /**
      * Stop all active consumers
      */
-    stopAllConsumers(): void {
+    async stopAllConsumers(): Promise<void> {
         const {instanceId} = this.config;
         const consumerCount = this.activeConsumers.size;
 
@@ -89,6 +116,8 @@ export class KinesisShardRebalancer {
             }
         }
 
+        await Promise.allSettled([...this.activeCycles]);
+        await Promise.allSettled([...this.activeTasks.values()]);
         this.activeConsumers.clear();
         logger.info(`[${instanceId}] All consumers stopped and cleaned up`);
     }
@@ -99,14 +128,14 @@ export class KinesisShardRebalancer {
     private async performRebalanceCycle(
         streamId: QueueName,
         shardLeaser: ShardLeaser,
-        processor: MessageConsumer<any, any>,
+        processor: MessageConsumer<ID>,
         currentShardIdsInLoop: Set<string>,
         heldShardsByStream: Map<QueueName, Set<string>>
     ): Promise<void> {
         const {instanceId} = this.config;
 
         // List available shards
-        const availableShards = await this.shardManager.listShards(streamId);
+        const availableShards = await this.shardManager.listEligibleShards(streamId, shardLeaser, this.config.waitForParents);
         if (!availableShards.length) {
             logger.info(`[${instanceId}] [${streamId}] No shards found, waiting...`);
             return;
@@ -170,7 +199,7 @@ export class KinesisShardRebalancer {
     private async acquireShards(
         streamId: QueueName,
         shardLeaser: ShardLeaser,
-        processor: MessageConsumer<any, any>,
+        processor: MessageConsumer<ID>,
         targetShards: Set<string>,
         currentShardIdsInLoop: Set<string>,
         heldShardsByStream: Map<QueueName, Set<string>>
@@ -178,6 +207,7 @@ export class KinesisShardRebalancer {
         const {instanceId, kinesis, textDecoder, isRunningCheck, isShardHeldCheck, onShardLost} = this.config;
 
         for (const shardId of targetShards) {
+            if (!isRunningCheck()) return;
             if (!currentShardIdsInLoop.has(shardId)) {
                 logger.debug(`[${instanceId}] [${streamId}] [${shardId}] Attempting to acquire lock`);
 
@@ -185,6 +215,10 @@ export class KinesisShardRebalancer {
                     const hasLock = await shardLeaser.acquireLock(shardId);
 
                     if (hasLock) {
+                        if (!isRunningCheck()) {
+                            await shardLeaser.releaseLock(shardId);
+                            return;
+                        }
                         logger.info(`[${instanceId}] [${streamId}] [${shardId}] Lock acquired successfully`);
                         this.config.onShardConnected?.(streamId, shardId);
 
@@ -224,7 +258,7 @@ export class KinesisShardRebalancer {
         streamId: QueueName,
         shardId: string,
         shardLeaser: ShardLeaser,
-        processor: MessageConsumer<any, any>,
+        processor: MessageConsumer<ID>,
         currentShardIdsInLoop: Set<string>,
         heldShardsByStream: Map<QueueName, Set<string>>
     ): void {
@@ -237,7 +271,7 @@ export class KinesisShardRebalancer {
             this.activeConsumers.delete(consumerKey);
         }
 
-        const consumer = new KinesisShardConsumer({
+        const consumerConfig: ConsumerConfig<ID> = {
             instanceId,
             streamId,
             shardId,
@@ -245,7 +279,9 @@ export class KinesisShardRebalancer {
             shardLeaser,
             processor,
             textDecoder,
+            processorTimeoutMs: this.config.processorTimeoutMs,
             onShardLost: () => {
+                this.config.onShardLost(streamId, shardId);
                 logger.debug(`[${instanceId}] [${streamId}] [${shardId}] Shard lost callback triggered`);
                 this.config.onShardDisconnected?.(streamId, shardId, 'error');
                 currentShardIdsInLoop.delete(shardId);
@@ -255,20 +291,28 @@ export class KinesisShardRebalancer {
             },
             isRunningCheck,
             isShardHeldCheck,
+            onShardComplete: () => this.config.onShardComplete?.(streamId, shardId),
             onCheckpoint: this.config.onCheckpoint
                 ? (sid, checkpoint, recordCount) => this.config.onCheckpoint!(streamId, sid, checkpoint, recordCount)
                 : undefined,
             adaptiveStrategy: this.config.adaptiveStrategy,
+            minReadIntervalMs: this.config.minReadIntervalMs,
+            readPacer: this.readPacer,
+            quarantineMalformed: this.config.quarantineMalformed,
             onPoisonPill: this.config.onPoisonPill
                 ? (sid, checkpoint, recordCount) => this.config.onPoisonPill!(streamId, sid, checkpoint, recordCount)
                 : undefined,
-        });
+            onRepeatedFailure: this.config.onRepeatedFailure
+                ? (sid, checkpoint, recordCount) => this.config.onRepeatedFailure!(streamId, sid, checkpoint, recordCount)
+                : undefined,
+        };
+        const consumer = this.config.createConsumer ? this.config.createConsumer(consumerConfig) : new KinesisShardConsumer<ID>(consumerConfig);
 
         this.activeConsumers.set(consumerKey, consumer);
         logger.debug(`[${instanceId}] [${streamId}] [${shardId}] Consumer added to active map (total: ${this.activeConsumers.size})`);
 
         // Start consumption in background with comprehensive error handling
-        consumer.consume()
+        const task = consumer.consume()
             .then(() => {
                 logger.info(`[${instanceId}] [${streamId}] [${shardId}] Consumer completed successfully`);
             })
@@ -280,9 +324,11 @@ export class KinesisShardRebalancer {
                 logger.debug(`[${instanceId}] [${streamId}] [${shardId}] Cleaning up consumer`);
                 currentShardIdsInLoop.delete(shardId);
                 this.activeConsumers.delete(consumerKey);
+                this.activeTasks.delete(consumerKey);
                 this.removeFromHeldShards(streamId, shardId, heldShardsByStream);
                 logger.debug(`[${instanceId}] [${streamId}] [${shardId}] Consumer cleanup completed (remaining: ${this.activeConsumers.size})`);
             });
+        this.activeTasks.set(consumerKey, task);
     }
 
     /**
@@ -368,6 +414,7 @@ export class KinesisShardRebalancer {
         if (consumer) {
             logger.debug(`[${instanceId}] [${streamId}] [${shardId}] Stopping consumer`);
             consumer.stop();
+            await this.activeTasks.get(consumerKey);
             this.activeConsumers.delete(consumerKey);
             logger.debug(`[${instanceId}] [${streamId}] [${shardId}] Consumer removed from map (remaining: ${this.activeConsumers.size})`);
         } else {

@@ -18,6 +18,14 @@ class TaskQueuesManager<ID> {
      */
     register<T extends MessageType>(queueName: QueueName, taskType: T, executor: TaskExecutor<ID, T>): void {
         queueName = getEnvironmentQueueName(queueName)
+        const durable = typeof executor.durable === 'object' ? executor.durable : {};
+        const lock = typeof executor.lock === 'object' ? executor.lock : {};
+        for (const value of [durable.leaseTimeoutMs, durable.executionTimeoutMs, lock.ttlMs,
+            !executor.multiple && executor.parallel ? executor.chunkSize : undefined]) {
+            if (value !== undefined && (!Number.isSafeInteger(value) || value < 1 || value > 2147483647)) {
+                throw new Error('Invalid executor timeout or capacity');
+            }
+        }
         // Ensure the queue is registered with the message queue
         this.messageQueue.register(queueName);
 

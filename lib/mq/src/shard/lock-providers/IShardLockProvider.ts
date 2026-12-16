@@ -21,7 +21,7 @@ import {QueueName} from "../../core/types.js";
 export interface IShardLockProvider {
     acquireLock(key: string, value: string, lock: number): Promise<boolean>;
 
-    setCheckpoint(shardId: string, sequenceNumber: string): Promise<void>;
+    setCheckpoint(shardId: string, sequenceNumber: string, owner: string | undefined): Promise<void>;
 
     getCheckpoint(shardId: string): Promise<string | null>;
 

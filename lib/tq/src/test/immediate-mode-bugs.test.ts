@@ -1,28 +1,9 @@
-/**
- * Regression tests for two immediate-mode bugs:
- *
- * BUG-1: addTasks() entity projection overwrites terminal status.
- *   In addTasks(), the 'scheduled' projection write happened AFTER addMessages().
- *   When a consumer processes the task synchronously during addMessages()
- *   (ImmediateQueue), postProcessTasks writes 'executed' first, then addTasks
- *   overwrites it with 'scheduled'.
- *
- * BUG-2: Retried tasks with store_on_failure get stuck in immediate mode.
- *   When a task with an ID fails and has retries remaining, postProcessTasks
- *   called updateTasksForRetry() which only persists to DB. Without
- *   processMatureTasks() running, the retry was never re-enqueued to MQ.
- *
- * Fix: BUG-1 — projection writes moved before addMessages() in each path.
- * Fix: BUG-2 — retry tasks are now re-enqueued to MQ after DB persist,
- *       with DB status='processing' to prevent double-execution via mature poller.
- */
 import {describe, expect, it, mock} from "bun:test";
 import {TaskHandler} from "../core/TaskHandler.js";
 import {TaskQueuesManager} from "../core/TaskQueuesManager.js";
 import {InMemoryAdapter, CronTask} from "../adapters";
 import {ImmediateQueue, InMemoryQueue, QueueName} from "@supergrowthai/mq";
 import type {BaseMessage} from "@supergrowthai/mq";
-import {MemoryCacheProvider} from "memoose-js";
 import type {ISingleTaskNonParallel} from "../core/base/interfaces.js";
 import type {
     IEntityProjectionProvider,
@@ -104,24 +85,15 @@ function createMockProvider(): IEntityProjectionProvider<string> & {
 function createImmediateStack(provider?: IEntityProjectionProvider<string>) {
     const databaseAdapter = new InMemoryAdapter();
     const messageQueue = new ImmediateQueue<string>();
-    const cacheProvider = new MemoryCacheProvider();
     const taskQueue = new TaskQueuesManager<string>(messageQueue);
 
     messageQueue.register(queueName);
 
-    const taskHandler = new TaskHandler<string>(
-        messageQueue,
-        taskQueue,
-        databaseAdapter,
-        cacheProvider,
-        undefined,
-        undefined,
-        {
+    const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter,
             entityProjection: provider,
-        }
-    );
+        });
 
-    return {databaseAdapter, messageQueue, cacheProvider, taskQueue, taskHandler};
+    return {databaseAdapter, messageQueue, taskQueue, taskHandler};
 }
 
 /**
@@ -131,26 +103,16 @@ function createImmediateStack(provider?: IEntityProjectionProvider<string>) {
 function createStandardStack(provider?: IEntityProjectionProvider<string>) {
     const databaseAdapter = new InMemoryAdapter();
     const messageQueue = new InMemoryQueue();
-    const cacheProvider = new MemoryCacheProvider();
     const taskQueue = new TaskQueuesManager<string>(messageQueue);
 
     messageQueue.register(queueName);
 
-    const taskHandler = new TaskHandler<string>(
-        messageQueue,
-        taskQueue,
-        databaseAdapter,
-        cacheProvider,
-        undefined,
-        undefined,
-        {
+    const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter,
             entityProjection: provider,
-        }
-    );
+        });
 
-    return {databaseAdapter, messageQueue, cacheProvider, taskQueue, taskHandler};
+    return {databaseAdapter, messageQueue, taskQueue, taskHandler};
 }
-
 
 // =====================================================================
 // BUG-1: addTasks() 'scheduled' projection overwrites terminal status
@@ -165,8 +127,8 @@ describe("BUG-1: addTasks projection overwrites terminal status in immediate mod
         const executor: ISingleTaskNonParallel<string, "immediate-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
-            default_retries: 0,
+
+            retries: 0,
             onTask: async (task, actions) => {
                 actions.success(task, {result: "done"});
             },
@@ -198,8 +160,8 @@ describe("BUG-1: addTasks projection overwrites terminal status in immediate mod
         const executor: ISingleTaskNonParallel<string, "immediate-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
-            default_retries: 0,
+
+            retries: 0,
             onTask: async (task, actions) => {
                 actions.success(task);
             },
@@ -229,8 +191,8 @@ describe("BUG-1: addTasks projection overwrites terminal status in immediate mod
         const executor: ISingleTaskNonParallel<string, "immediate-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
-            default_retries: 0,
+
+            retries: 0,
             onTask: async (task, actions) => {
                 actions.fail(task, new Error("Boom"));
             },
@@ -248,18 +210,16 @@ describe("BUG-1: addTasks projection overwrites terminal status in immediate mod
     });
 });
 
-
 // =====================================================================
 // BUG-2: Retried tasks get stuck in immediate mode
 // =====================================================================
 
 describe("BUG-2: Retried tasks stuck in immediate mode (no processMatureTasks)", () => {
 
-    it("FIX: retry task persisted to DB with 'processing' AND re-enqueued to MQ", async () => {
+    it("retry persists until due before publication", async () => {
         const provider = createMockProvider();
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
 
         messageQueue.register(queueName);
@@ -272,21 +232,13 @@ describe("BUG-2: Retried tasks stuck in immediate mode (no processMatureTasks)",
             return originalAddMessages(queueId, messages);
         };
 
-        const taskHandler = new TaskHandler<string>(
-            messageQueue,
-            taskQueue,
-            databaseAdapter,
-            cacheProvider,
-            undefined,
-            undefined,
-            {entityProjection: provider}
-        );
+        const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter, entityProjection: provider});
 
         const executor: ISingleTaskNonParallel<string, "immediate-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
-            default_retries: 3,
+
+            retries: 3,
             onTask: async (task, actions) => {
                 actions.fail(task, new Error("Transient"));
             },
@@ -310,20 +262,18 @@ describe("BUG-2: Retried tasks stuck in immediate mode (no processMatureTasks)",
             newTasks: [],
         });
 
-        // 1. MQ received the retry task
-        expect(mqAddCalls.length).toBe(1);
-        expect(mqAddCalls[0][0].id).toBe(taskId);
-
-        // 2. DB has status='processing' to block processMatureTasks
+        expect(mqAddCalls).toHaveLength(0);
         const [retryInDb] = await databaseAdapter.getTasksByIds([taskId]);
         expect(retryInDb).toBeDefined();
-        expect(retryInDb!.status).toBe("processing");
+        expect(retryInDb!.status).toBe("scheduled");
         expect(retryInDb!.execution_stats?.retry_count).toBe(1);
         expect(retryInDb!.execute_at.getTime()).toBeGreaterThan(Date.now());
 
-        // 3. processMatureTasks CANNOT find this task — double-execution prevention
-        const matureTasks = await databaseAdapter.getMatureTasks(Date.now() + 600_000);
-        expect(matureTasks.find(t => t.id === taskId)).toBeUndefined();
+        await taskHandler.startConsumingTasks(queueName);
+        await Bun.sleep(110);
+        await taskHandler.runSchedulerOnce();
+        expect(mqAddCalls[0][0].id).toBe(taskId);
+        await taskHandler.shutdown();
     });
 
     it("retryable failure emits no terminal projection (retry is not a final failure)", async () => {
@@ -333,8 +283,8 @@ describe("BUG-2: Retried tasks stuck in immediate mode (no processMatureTasks)",
         const executor: ISingleTaskNonParallel<string, "immediate-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
-            default_retries: 2,
+
+            retries: 2,
             onTask: async (task, actions) => {
                 actions.fail(task, new Error("Transient"));
             },
@@ -366,10 +316,9 @@ describe("BUG-2: Retried tasks stuck in immediate mode (no processMatureTasks)",
         expect(terminalProjections.length).toBe(0);
     });
 
-    it("FALLBACK: MQ failure leaves DB as 'processing' for stale recovery", async () => {
+    it("MQ failure releases the dispatch claim", async () => {
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
 
         messageQueue.register(queueName);
@@ -379,18 +328,14 @@ describe("BUG-2: Retried tasks stuck in immediate mode (no processMatureTasks)",
             throw new Error("MQ unavailable");
         };
 
-        const taskHandler = new TaskHandler<string>(
-            messageQueue,
-            taskQueue,
-            databaseAdapter,
-            cacheProvider,
+        const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter}
         );
 
         const executor: ISingleTaskNonParallel<string, "immediate-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
-            default_retries: 3,
+
+            retries: 3,
             onTask: async (task, actions) => {
                 actions.fail(task, new Error("Transient"));
             },
@@ -412,15 +357,12 @@ describe("BUG-2: Retried tasks stuck in immediate mode (no processMatureTasks)",
             newTasks: [],
         });
 
-        // MQ failed → DB stays 'processing'. Stale recovery (2-day timeout in
-        // getMatureTasks) will eventually reset it to 'scheduled'.
+        await taskHandler.startConsumingTasks(queueName);
+        await Bun.sleep(110);
+        await expect(taskHandler.runSchedulerOnce()).rejects.toThrow();
         const [retryTask] = await databaseAdapter.getTasksByIds([taskId]);
-        expect(retryTask).toBeDefined();
-        expect(retryTask!.status).toBe("processing");
-
-        // processMatureTasks cannot pick it up immediately (double-exec prevention)
-        const matureTasks = await databaseAdapter.getMatureTasks(Date.now() + 600_000);
-        expect(matureTasks.find(t => t.id === taskId)).toBeUndefined();
+        expect(retryTask.status).toBe('scheduled');
+        await taskHandler.shutdown();
     });
 
     it("E2E: fail → retry → succeed completes full lifecycle in immediate mode", async () => {
@@ -431,8 +373,8 @@ describe("BUG-2: Retried tasks stuck in immediate mode (no processMatureTasks)",
         const executor: ISingleTaskNonParallel<string, "immediate-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
-            default_retries: 2,
+
+            retries: 2,
             onTask: async (task, actions) => {
                 executionCount++;
                 if (executionCount === 1) {
@@ -456,6 +398,8 @@ describe("BUG-2: Retried tasks stuck in immediate mode (no processMatureTasks)",
         // → ImmediateQueue processes retry synchronously → succeed → postProcess
         await taskHandler.addTasks([task]);
 
+        await Bun.sleep(110);
+        await taskHandler.runSchedulerOnce();
         // Task must have been executed exactly twice (1 fail + 1 success)
         expect(executionCount).toBe(2);
 

@@ -34,10 +34,13 @@ export abstract class MongoRedisShardLockProvider implements IShardLockProvider 
             'NX' // Only set if not exists
         );
 
-        return result === 'OK';
+        if (result !== 'OK') return false;
+        await this.installGeneration(shardId, instanceId);
+        return this.renewLock(shardId, instanceId, lockTTLMs);
     }
 
-    abstract setCheckpoint(shardId: string, sequenceNumber: string): Promise<void>;
+    abstract setCheckpoint(shardId: string, sequenceNumber: string, owner: string | undefined): Promise<void>;
+    protected abstract installGeneration(shardId: string, owner: string): Promise<void>;
 
     abstract getCheckpoint(shardId: string): Promise<string | null>;
 
@@ -97,4 +100,3 @@ export abstract class MongoRedisShardLockProvider implements IShardLockProvider 
             .sort(); // Sort for consistent ordering
     }
 }
-

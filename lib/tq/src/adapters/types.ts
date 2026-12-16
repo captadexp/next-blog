@@ -4,6 +4,16 @@ import {BaseMessage} from "@supergrowthai/mq";
  * Extended task structure for cron tasks with additional fields
  */
 export type CronTask<ID = any> = BaseMessage<ID> & {
+    origin_id?: string
+    revision?: string
+    worker_id?: string
+    lease_until?: Date
+    deadline?: Date
+    attempt_count?: number
+    attempt_id?: string
+    quarantined_at?: Date | null
+    pending_children?: CronTask<ID>[]
+    join_id?: ID
     task_group?: string
     task_hash?: string
     /** Result returned by executor via actions.success(task, result) */

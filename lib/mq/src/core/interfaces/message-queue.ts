@@ -3,6 +3,7 @@ import type {BaseMessage, MessageConsumer} from "./base.js";
 import type {QueueLifecycleConfig} from "./lifecycle.js";
 
 export interface IMessageQueue<ID> {
+    readonly processorTimeoutMs?: number;
     /**
      * Returns the name of the queue implementation
      */
@@ -19,7 +20,7 @@ export interface IMessageQueue<ID> {
      * Starts consuming messages from the queue in a background polling loop.
      *
      * **IMPORTANT:** This method returns immediately after starting the consumer.
-     * The return value is always `undefined as T`. Processing happens in the background.
+
      *
      * To stop consumption, either:
      * - Pass an AbortSignal and call `abort()` on the controller
@@ -38,7 +39,7 @@ export interface IMessageQueue<ID> {
      * // To stop: controller.abort() or queue.shutdown()
      * ```
      */
-    consumeMessagesStream<T = void>(queueId: QueueName, processor: MessageConsumer<ID, T>, signal?: AbortSignal): Promise<T>;
+    consumeMessagesStream(queueId: QueueName, processor: MessageConsumer<ID>, signal?: AbortSignal, batchSize?: number): Promise<void>;
 
     /**
      * Stops consuming messages and cleans up resources
@@ -51,7 +52,7 @@ export interface IMessageQueue<ID> {
      * @param processor Function to process messages
      * @param limit Maximum number of messages to process
      */
-    consumeMessagesBatch<T = void>(queueId: QueueName, processor: MessageConsumer<ID, T>, limit?: number): Promise<T>;
+    consumeMessagesBatch(queueId: QueueName, processor: MessageConsumer<ID>, limit?: number): Promise<void>;
 
     /**
      * Registers a queue with the message queue

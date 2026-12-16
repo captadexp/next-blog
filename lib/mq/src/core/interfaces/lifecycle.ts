@@ -43,6 +43,7 @@ export interface CheckpointInfo {
 // ============ Lifecycle Provider ============
 
 export interface IQueueLifecycleProvider {
+    onShardEvent?(event: {queue_id: string; shard_id: string; type: 'complete' | 'repeated_failure' | 'lease_lost'; checkpoint?: string}): void | Promise<void>;
     /** Called when a message is published to the queue */
     onMessagePublished?(info: QueueInfo & {
         message_type: string;

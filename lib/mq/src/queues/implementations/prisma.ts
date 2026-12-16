@@ -1,4 +1,4 @@
-import {CacheProvider} from "memoose-js";
+import {deliveryUntil, processClaimed} from './delivery-lease';
 import {
     BaseMessage,
     getEnvironmentQueueName,
@@ -8,14 +8,11 @@ import {
     QueueLifecycleConfig,
     QueueName
 } from "../../core/index.js";
-import {LockManager, Logger, LogLevel} from "@supergrowthai/utils";
+import {Logger, LogLevel} from "@supergrowthai/utils";
 import {PrismaClient} from "@prisma/client/extension";
 
 const logger = new Logger('PrismaQueue', LogLevel.INFO);
 
-// Retry configuration
-const DEFAULT_MAX_RETRIES = 3;
-const DEFAULT_RETRY_AFTER_MS = 30000; // 30 seconds
 
 // ---- Type utilities ----
 
@@ -40,18 +37,13 @@ type EnsureModelShape<Delegate, Needed> =
  * Prisma-backed message queue implementation.
  *
  * @description Persists messages to any Prisma model with status tracking.
- * Uses application-level locking for single-instance deployments.
  *
- * @use-case Single-instance production deployments with Prisma ORM
- * @multi-instance NOT SAFE - uses application-level lock, not distributed lock.
- *   For multi-instance, use KinesisQueue with Redis lock provider.
  * @persistence Full - messages stored in database until processed/expired
  * @requires Prisma client with a model matching BaseMessage structure
  *
  * @features
  * - execute_at scheduling: messages only consumed when execute_at <= now
  * - expires_at expiration: messages marked 'expired' if past expiry
- * - Retry logic: 3 attempts with 30s backoff on failure
  *
  * @typeParam TId - The ID type (string, number, etc.)
  * @typeParam K - The Prisma model key (e.g. 'messageQueue')
@@ -62,7 +54,6 @@ type EnsureModelShape<Delegate, Needed> =
  * const queue = new PrismaQueue({
  *   prismaClient: prisma,
  *   messageModel: 'messageQueue',
- *   cacheAdapter: redisAdapter
  * });
  * ```
  */
@@ -74,16 +65,15 @@ export class PrismaQueue<
 
     private isRunning = false;
     private processingIntervals = new Map<QueueName, NodeJS.Timeout>();
-    private lockManager: LockManager;
     private registeredQueues = new Set<QueueName>();
     private lifecycleProvider?: IQueueLifecycleProvider;
     private lifecycleMode: 'sync' | 'async' = 'async';
+    private readonly active = new Set<Promise<unknown>>();
     private consumerId: string;
 
     constructor(private config: {
         prismaClient: ClientWithModel<K>;
         messageModel: K;
-        cacheAdapter: CacheProvider<string>;
         /**
          * Phantom type param that enforces:
          *  - client has model K
@@ -91,11 +81,10 @@ export class PrismaQueue<
          * Do not pass at runtime.
          */
         _shapeCheck?: EnsureModelShape<PrismaClient[K], Msg> & (Msg extends BaseMessage<TId> & {
-            _id?: any,
+            delivery_id?: string,
             id: TId
         } ? unknown : never);
     }) {
-        this.lockManager = new LockManager(config.cacheAdapter, {prefix: 'prisma-mq-lock:', defaultTimeout: 300});
         this.consumerId = `prisma-${process.pid}-${Date.now()}`;
     }
 
@@ -119,12 +108,12 @@ export class PrismaQueue<
             await this.delegate.createMany({
                 data: messages.map(message => ({
                     ...message,
-                    _id: (message as any)._id || this.generateId(),
+                    delivery_id: crypto.randomUUID(), delivery_attempt: 0,
                     queue_id: queueId,
-                    created_at: (message as any).created_at || new Date(),
+                    created_at: message.created_at,
                     status: 'scheduled'
                 })),
-                skipDuplicates: true
+
             });
 
             // Emit onMessagePublished for each message
@@ -173,13 +162,13 @@ export class PrismaQueue<
         logger.info(`Registered queue ${normalizedQueueId}`);
     }
 
-    async consumeMessagesStream<T = void>(
+    async consumeMessagesStream(
         queueId: QueueName,
-        processor: MessageConsumer<TId, T>,
-        signal?: AbortSignal
-    ): Promise<T> {
+        processor: MessageConsumer<TId>,
+        signal?: AbortSignal, batchSize?: number
+    ): Promise<void> {
         queueId = getEnvironmentQueueName(queueId);
-        if (signal?.aborted) return undefined as T;
+        if (signal?.aborted) return;
 
         if (!this.registeredQueues.has(queueId)) {
             throw new Error(`Queue ${queueId} is not registered`);
@@ -202,7 +191,7 @@ export class PrismaQueue<
 
             const interval = setInterval(async () => {
                 if (this.isRunning && (!signal || !signal.aborted)) {
-                    await this.consumeMessagesBatch(queueId, processor);
+                    await this.consumeMessagesBatch(queueId, processor, batchSize).catch(error => logger.error("Delivery failed", error));
                 }
             }, 5000);
 
@@ -230,132 +219,58 @@ export class PrismaQueue<
         }
 
         logger.info(`Started consuming from Prisma queue ${queueId}`);
-        await this.consumeMessagesBatch(queueId, processor);
+        await this.consumeMessagesBatch(queueId, processor, batchSize);
 
-        return undefined as T;
+        return;
     }
 
-    async consumeMessagesBatch<T = void>(
+    async consumeMessagesBatch(
         queueId: QueueName,
-        processor: MessageConsumer<TId, T>,
+        processor: MessageConsumer<TId>,
         limit: number = 10
-    ): Promise<T> {
+    ): Promise<void> {
+        const operation = this.deliver(queueId, processor, limit);
+        this.active.add(operation);
+        try { return await operation; }
+        finally { this.active.delete(operation); }
+    }
+
+    private async deliver(
+        queueId: QueueName,
+        processor: MessageConsumer<TId>,
+        limit: number = 10
+    ): Promise<void> {
         queueId = getEnvironmentQueueName(queueId);
-        if (!this.isRunning) return undefined as T;
+        if (!this.isRunning) return;
 
         if (!this.registeredQueues.has(queueId)) {
             throw new Error(`Queue ${queueId} is not registered`);
         }
 
-        const lockKey = `queue:${queueId}:${process.env.INSTANCE_ID || 'default'}`;
-        const lockAcquired = await this.lockManager.acquire(lockKey, 60);
-        if (!lockAcquired) return undefined as T;
-
-        try {
-            const now = new Date();
-
-            // Mark expired messages before fetching
-            await this.delegate.updateMany({
-                where: {
-                    queue_id: queueId,
-                    status: 'scheduled',
-                    expires_at: {lt: now, not: null}
-                },
-                data: {status: 'expired', updated_at: now}
-            });
-
-            // Fetch messages that are ready to execute (execute_at <= now) and not expired
-            const messages = await this.delegate.findMany({
-                where: {
-                    queue_id: queueId,
-                    status: 'scheduled',
-                    execute_at: {lte: now},
-                    OR: [
-                        {expires_at: null},
-                        {expires_at: {gt: now}}
-                    ]
-                },
-                take: limit,
-                orderBy: {created_at: 'asc'}
-            }) as Msg[];
-
-            if (messages.length === 0) return undefined as T;
-
-            const messageIds = messages.map((m: any) => m._id);
-
-            await this.delegate.updateMany({
-                where: {_id: {in: messageIds}},
-                data: {
-                    status: 'processing',
-                    processing_started_at: new Date(),
-                    updated_at: new Date()
-                }
-            });
-
-            try {
-                // Emit onMessageConsumed for each message
-                if (this.lifecycleProvider?.onMessageConsumed) {
-                    const nowMs = Date.now();
-                    for (const msg of messages) {
-                        const age = nowMs - ((msg as any).created_at?.getTime() || nowMs);
-                        this.emitLifecycleEvent(
-                            this.lifecycleProvider.onMessageConsumed,
-                            {
-                                queue_id: queueId,
-                                provider: 'prisma' as const,
-                                message_type: msg.type,
-                                message_id: String(msg.id),
-                                age_ms: age
-                            }
-                        );
-                    }
-                }
-
-                const result = await processor(`prisma:${queueId}`, messages);
-
-                await this.delegate.updateMany({
-                    where: {_id: {in: messageIds}},
-                    data: {status: 'executed', updated_at: new Date()}
-                });
-
-                logger.info(`Processed ${messages.length} messages from Prisma queue ${queueId}`);
-                return result;
-            } catch (error) {
-                logger.error(`Error processing messages from Prisma queue ${queueId}:`, error);
-
-                // Implement retry logic for failed messages
-                for (const message of messages) {
-                    const currentRetries = (message as any).retries || 0;
-                    const msgId = (message as any)._id;
-
-                    if (currentRetries < DEFAULT_MAX_RETRIES) {
-                        const retryAfter = (message as any).retry_after || DEFAULT_RETRY_AFTER_MS;
-                        await this.delegate.update({
-                            where: {_id: msgId},
-                            data: {
-                                status: 'scheduled',
-                                execute_at: new Date(Date.now() + retryAfter),
-                                updated_at: new Date(),
-                                retries: currentRetries + 1
-                            }
-                        });
-                        logger.info(`Message ${msgId} scheduled for retry ${currentRetries + 1}/${DEFAULT_MAX_RETRIES}`);
-                    } else {
-                        await this.delegate.update({
-                            where: {_id: msgId},
-                            data: {status: 'failed', updated_at: new Date()}
-                        });
-                        logger.warn(`Message ${msgId} exceeded max retries, marked as failed`);
-                    }
-                }
-                throw error;
-            }
-        } catch (error) {
-            logger.error(`Error in batch processing for Prisma queue ${queueId}:`, error);
-            throw error;
-        } finally {
-            await this.lockManager.release(lockKey);
-        }
+        const now = new Date();
+        const token = crypto.randomUUID();
+        const ready = {queue_id: queueId, OR: [
+            {status: 'scheduled', execute_at: {lte: now}},
+            {status: 'processing', delivery_until: {lte: now}}
+        ]};
+        await this.delegate.updateMany({where: {...ready, expires_at: {lte: now}}, data: {status: 'expired'}});
+        const orderBy = [{created_at: 'asc'}, {delivery_id: 'asc'}] as const;
+        const ids = await this.delegate.findMany({where: ready, select: {delivery_id: true}, orderBy, take: limit});
+        if (!ids.length) return;
+        await this.delegate.updateMany({where: {...ready, delivery_id: {in: ids.map((row: {delivery_id: string}) => row.delivery_id)}},
+            data: {status: 'processing', delivery_token: token, delivery_until: deliveryUntil(), delivery_attempt: {increment: 1}}});
+        const owner = {queue_id: queueId, status: 'processing', delivery_token: token};
+        const rows = await this.delegate.findMany({where: owner, orderBy}) as (Msg & {delivery_id: string})[];
+        const update = async (ids: string[], patch: Partial<BaseMessage<TId>>) =>
+            (await this.delegate.updateMany({where: {...owner, delivery_until: {gt: new Date()}, delivery_id: {in: ids}}, data: patch})).count;
+        if (!rows.length) return;
+        const messages = rows.map(({delivery_token, delivery_until, ...m}) =>
+            ({...m, status: 'scheduled' as const}));
+        for (const message of messages) this.emitLifecycleEvent(this.lifecycleProvider?.onMessageConsumed, {
+            queue_id: queueId, provider: 'prisma' as const, message_type: message.type,
+            message_id: message.id?.toString(), age_ms: Date.now() - message.created_at.getTime()
+        });
+        await processClaimed(`prisma:${queueId}`, messages, rows.map(row => row.delivery_id), processor, update);
     }
 
     private emitLifecycleEvent<T>(
@@ -375,6 +290,7 @@ export class PrismaQueue<
 
     async shutdown(): Promise<void> {
         this.isRunning = false;
+        await Promise.allSettled([...this.active]);
 
         for (const [queueId, interval] of this.processingIntervals.entries()) {
             clearInterval(interval);
@@ -384,7 +300,4 @@ export class PrismaQueue<
         logger.info('Prisma queue shut down');
     }
 
-    private generateId(): TId {
-        return crypto.randomUUID() as TId;
-    }
 }

@@ -8,7 +8,6 @@ import {TaskRunner} from "../core/TaskRunner.js";
 import type {QueueName} from "@supergrowthai/mq";
 import {InMemoryQueue} from "@supergrowthai/mq";
 import type {ISingleTaskNonParallel, IMultiTaskExecutor, ExecutorActions} from "../core/base/interfaces.js";
-import {MemoryCacheProvider} from "memoose-js";
 import type {ITaskLifecycleProvider, TaskContext, TaskTiming} from "../core/lifecycle.js";
 
 declare module "@supergrowthai/mq" {
@@ -213,7 +212,6 @@ describe("RFC-001: Result Persistence", () => {
             const databaseAdapter = new InMemoryAdapter();
             const taskQueue = new TaskQueuesManager<string>(messageQueue);
             const taskStore = new TaskStore<string>(databaseAdapter);
-            const cacheProvider = new MemoryCacheProvider();
 
             let completedResult: unknown = undefined;
 
@@ -224,7 +222,7 @@ describe("RFC-001: Result Persistence", () => {
             };
 
             const taskRunner = new TaskRunner<string>({
-                messageQueue, taskQueue, taskStore, cacheProvider,
+                messageQueue, taskQueue, taskStore,
                 generateId: () => databaseAdapter.generateId(),
                 lifecycleProvider,
             });
@@ -232,7 +230,7 @@ describe("RFC-001: Result Persistence", () => {
             const executor: ISingleTaskNonParallel<string, "rfc001-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
+
                 onTask: async (task, actions) => {
                     actions.success(task, {computed: 123});
                 }
@@ -255,16 +253,14 @@ describe("RFC-001: Result Persistence", () => {
             const messageQueue = new InMemoryQueue();
             const databaseAdapter = new InMemoryAdapter();
             const taskQueue = new TaskQueuesManager<string>(messageQueue);
-            const cacheProvider = new MemoryCacheProvider();
-            const taskHandler = new TaskHandler<string>(messageQueue, taskQueue, databaseAdapter, cacheProvider);
+            const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter});
 
             const task = makeTask();
-            await databaseAdapter.addTasksToScheduled([task]);
 
             const executor: ISingleTaskNonParallel<string, "rfc001-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
+
                 onTask: async (t, actions) => {
                     actions.success(t, {pipeline: "works"});
                 }
@@ -273,7 +269,7 @@ describe("RFC-001: Result Persistence", () => {
             taskQueue.register(QUEUE, "rfc001-task", executor);
 
             // Add tasks to MQ and consume
-            await messageQueue.addMessages(QUEUE, [task]);
+            await taskHandler.addTasks([task].map(t => ({...t, durable: true})));
             await taskHandler.startConsumingTasks(QUEUE);
             await new Promise(resolve => setTimeout(resolve, 1500));
 
@@ -289,18 +285,15 @@ describe("RFC-001: Result Persistence", () => {
             const messageQueue = new InMemoryQueue();
             const databaseAdapter = new InMemoryAdapter();
             const taskQueue = new TaskQueuesManager<string>(messageQueue);
-            const cacheProvider = new MemoryCacheProvider();
-            const taskHandler = new TaskHandler<string>(messageQueue, taskQueue, databaseAdapter, cacheProvider);
+            const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter});
 
             const taskA = makeTask({id: "task-a", payload: {input: "A"}});
             const taskB = makeTask({id: "task-b", payload: {input: "B"}});
             const taskC = makeTask({id: "task-c", payload: {input: "C"}});
 
-            await databaseAdapter.addTasksToScheduled([taskA, taskB, taskC]);
-
             const executor: IMultiTaskExecutor<string, "rfc001-task"> = {
                 multiple: true,
-                store_on_failure: true,
+
                 onTasks: async (tasks, actions) => {
                     for (const t of tasks) {
                         const p = t.payload as {input: string};
@@ -317,7 +310,7 @@ describe("RFC-001: Result Persistence", () => {
 
             taskQueue.register(QUEUE, "rfc001-task", executor);
 
-            await messageQueue.addMessages(QUEUE, [taskA, taskB, taskC]);
+            await taskHandler.addTasks([taskA, taskB, taskC].map(t => ({...t, durable: true})));
             await taskHandler.startConsumingTasks(QUEUE);
             await new Promise(resolve => setTimeout(resolve, 1500));
 
@@ -338,18 +331,16 @@ describe("RFC-001: Result Persistence", () => {
             const messageQueue = new InMemoryQueue();
             const databaseAdapter = new InMemoryAdapter();
             const taskQueue = new TaskQueuesManager<string>(messageQueue);
-            const cacheProvider = new MemoryCacheProvider();
-            const taskHandler = new TaskHandler<string>(messageQueue, taskQueue, databaseAdapter, cacheProvider);
+            const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter});
 
             // Task with 0 retries — will be exhausted on first failure
             const task = makeTask({retries: 0});
-            await databaseAdapter.addTasksToScheduled([task]);
 
             const executor: ISingleTaskNonParallel<string, "rfc001-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
-                default_retries: 0,
+
+                retries: 0,
                 onTask: async (t, actions) => {
                     actions.fail(t, new Error("gpu crashed"), {gpu_id: "gpu-3"});
                 }
@@ -357,7 +348,7 @@ describe("RFC-001: Result Persistence", () => {
 
             taskQueue.register(QUEUE, "rfc001-task", executor);
 
-            await messageQueue.addMessages(QUEUE, [task]);
+            await taskHandler.addTasks([task].map(t => ({...t, durable: true})));
             await taskHandler.startConsumingTasks(QUEUE);
             await new Promise(resolve => setTimeout(resolve, 1500));
 
@@ -374,16 +365,14 @@ describe("RFC-001: Result Persistence", () => {
             const messageQueue = new InMemoryQueue();
             const databaseAdapter = new InMemoryAdapter();
             const taskQueue = new TaskQueuesManager<string>(messageQueue);
-            const cacheProvider = new MemoryCacheProvider();
-            const taskHandler = new TaskHandler<string>(messageQueue, taskQueue, databaseAdapter, cacheProvider);
+            const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter});
 
             const task = makeTask();
-            await databaseAdapter.addTasksToScheduled([task]);
 
             const executor: ISingleTaskNonParallel<string, "rfc001-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
+
                 onTask: async (t, actions) => {
                     actions.success(t, {data: "x".repeat(300 * 1024)});
                 }
@@ -391,7 +380,7 @@ describe("RFC-001: Result Persistence", () => {
 
             taskQueue.register(QUEUE, "rfc001-task", executor);
 
-            await messageQueue.addMessages(QUEUE, [task]);
+            await taskHandler.addTasks([task].map(t => ({...t, durable: true})));
             await taskHandler.startConsumingTasks(QUEUE);
             await new Promise(resolve => setTimeout(resolve, 1500));
 
@@ -407,7 +396,6 @@ describe("RFC-001: Result Persistence", () => {
             const messageQueue = new InMemoryQueue();
             const databaseAdapter = new InMemoryAdapter();
             const taskQueue = new TaskQueuesManager<string>(messageQueue);
-            const cacheProvider = new MemoryCacheProvider();
 
             let lifecycleResult: unknown = undefined;
 
@@ -417,19 +405,14 @@ describe("RFC-001: Result Persistence", () => {
                 }
             };
 
-            const taskHandler = new TaskHandler<string>(
-                messageQueue, taskQueue, databaseAdapter, cacheProvider,
-                undefined, undefined,
-                {lifecycleProvider}
-            );
+            const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter, lifecycleProvider});
 
             const task = makeTask();
-            await databaseAdapter.addTasksToScheduled([task]);
 
             const executor: ISingleTaskNonParallel<string, "rfc001-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
+
                 onTask: async (t, actions) => {
                     actions.success(t, {lifecycle: "consistent"});
                 }
@@ -437,7 +420,7 @@ describe("RFC-001: Result Persistence", () => {
 
             taskQueue.register(QUEUE, "rfc001-task", executor);
 
-            await messageQueue.addMessages(QUEUE, [task]);
+            await taskHandler.addTasks([task].map(t => ({...t, durable: true})));
             await taskHandler.startConsumingTasks(QUEUE);
             await new Promise(resolve => setTimeout(resolve, 1500));
 
@@ -460,25 +443,21 @@ describe("RFC-001: Result Persistence", () => {
             const messageQueue = new InMemoryQueue();
             const databaseAdapter = new InMemoryAdapter();
             const taskQueue = new TaskQueuesManager<string>(messageQueue);
-            const cacheProvider = new MemoryCacheProvider();
 
             // Import AsyncTaskManager
             const {AsyncTaskManager} = await import("../core/async/AsyncTaskManager.js");
             const asyncTaskManager = new AsyncTaskManager<string>(10);
 
-            const taskHandler = new TaskHandler<string>(
-                messageQueue, taskQueue, databaseAdapter, cacheProvider,
-                asyncTaskManager
+            const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter, asyncTaskManager}
             );
 
             const task = makeTask();
-            await databaseAdapter.addTasksToScheduled([task]);
 
             // Executor that takes longer than handoff timeout
             const executor: ISingleTaskNonParallel<string, "rfc001-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
+
                 asyncConfig: {
                     handoffTimeout: 50, // 50ms — task will take longer
                 },
@@ -490,7 +469,7 @@ describe("RFC-001: Result Persistence", () => {
 
             taskQueue.register(QUEUE, "rfc001-task", executor);
 
-            await messageQueue.addMessages(QUEUE, [task]);
+            await taskHandler.addTasks([task].map(t => ({...t, durable: true})));
             await taskHandler.startConsumingTasks(QUEUE);
 
             // Wait for async completion
@@ -516,19 +495,17 @@ describe("RFC-001: Result Persistence", () => {
             const messageQueue = new InMemoryQueue();
             const databaseAdapter = new InMemoryAdapter();
             const taskQueue = new TaskQueuesManager<string>(messageQueue);
-            const cacheProvider = new MemoryCacheProvider();
-            const taskHandler = new TaskHandler<string>(messageQueue, taskQueue, databaseAdapter, cacheProvider);
+            const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter});
 
             // 10 tasks: 7 with results, 3 without
             const tasks: CronTask<string>[] = [];
             for (let i = 0; i < 10; i++) {
                 tasks.push(makeTask({id: `unified-${i}`, payload: {input: `task-${i}`}}));
             }
-            await databaseAdapter.addTasksToScheduled(tasks);
 
             const executor: IMultiTaskExecutor<string, "rfc001-task"> = {
                 multiple: true,
-                store_on_failure: true,
+
                 onTasks: async (batchTasks, actions) => {
                     for (let i = 0; i < batchTasks.length; i++) {
                         if (i < 7) {
@@ -542,7 +519,7 @@ describe("RFC-001: Result Persistence", () => {
 
             taskQueue.register(QUEUE, "rfc001-task", executor);
 
-            await messageQueue.addMessages(QUEUE, tasks);
+            await taskHandler.addTasks(tasks.map(t => ({...t, durable: true})));
             await taskHandler.startConsumingTasks(QUEUE);
             await new Promise(resolve => setTimeout(resolve, 1500));
 
@@ -571,18 +548,16 @@ describe("RFC-001: Result Persistence", () => {
             const messageQueue = new InMemoryQueue();
             const databaseAdapter = new InMemoryAdapter();
             const taskQueue = new TaskQueuesManager<string>(messageQueue);
-            const cacheProvider = new MemoryCacheProvider();
-            const taskHandler = new TaskHandler<string>(messageQueue, taskQueue, databaseAdapter, cacheProvider);
+            const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter});
 
             const task = makeTask({retries: 0});
-            await databaseAdapter.addTasksToScheduled([task]);
 
             // Executor that crashes without calling fail()
             const executor: ISingleTaskNonParallel<string, "rfc001-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
-                default_retries: 0,
+
+                retries: 0,
                 onTask: async (_t, _actions) => {
                     throw new Error("unhandled crash");
                 }
@@ -590,7 +565,7 @@ describe("RFC-001: Result Persistence", () => {
 
             taskQueue.register(QUEUE, "rfc001-task", executor);
 
-            await messageQueue.addMessages(QUEUE, [task]);
+            await taskHandler.addTasks([task].map(t => ({...t, durable: true})));
             await taskHandler.startConsumingTasks(QUEUE);
             await new Promise(resolve => setTimeout(resolve, 1500));
 

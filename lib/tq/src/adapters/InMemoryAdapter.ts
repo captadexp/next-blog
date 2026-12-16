@@ -58,20 +58,36 @@ class InMemoryAdapter implements ITaskStorageAdapter<string> {
         return addedTasks;
     }
 
-    async getMatureTasks(timestamp: number): Promise<CronTask<string>[]> {
-        const matureTasks: CronTask<string>[] = [];
-        for (const [id, task] of Array.from(this.scheduledTasks.entries())) {
-            if (task.execute_at.getTime() <= timestamp && task.status !== 'processing' && task.status !== 'executed') {
-                matureTasks.push(task);
-            }
+    async scheduleTasks(tasks: CronTask<string>[]): Promise<CronTask<string>[]> {
+        const prepared = tasks.map(task => ({...task, id: task.id ?? this.generateId()}));
+        const ids = prepared.map(task => task.id);
+        if (new Set(ids).size !== ids.length || ids.some(id => this.scheduledTasks.has(id))) {
+            throw new Error('Duplicate scheduled task ID');
         }
-        return matureTasks;
+        return this.addTasksToScheduled(prepared);
+    }
+
+    async scan(queue: CronTask<string>['queue_id'], status: CronTask<string>['status'], limit: number, before?: Date): Promise<CronTask<string>[]> {
+        const field = status === 'scheduled' ? 'execute_at' : 'lease_until';
+        return [...this.scheduledTasks.values()].filter(t => t.queue_id === queue && t.status === status &&
+            (!before || (t[field] && t[field]! <= before)))
+            .sort((a,b) => Number(a[field]) - Number(b[field])).slice(0, limit).map(t => ({...t}));
+    }
+
+    async transition(task: CronTask<string>, patch: Partial<CronTask<string>>, guard?: 'live' | 'expired'): Promise<boolean> {
+        if (task.id == null) throw new Error('Missing task identity');
+        const now = new Date();
+        const current = this.scheduledTasks.get(task.id);
+        if (!current || current.status !== task.status || current.revision !== task.revision) return false;
+        if (guard && (!current.lease_until || (current.lease_until > now) !== (guard === 'live'))) return false;
+        this.scheduledTasks.set(task.id, {...current, ...patch, updated_at: now} as CronTask<string>);
+        return true;
     }
 
     async markTasksAsProcessing(tasks: CronTask<string>[], processingStartedAt: Date): Promise<void> {
         for (const task of tasks) {
             const existingTask = this.scheduledTasks.get(task.id!);
-            if (existingTask) {
+            if (existingTask && !existingTask.revision && ['scheduled','processing'].includes(existingTask.status)) {
                 existingTask.status = 'processing';
                 existingTask.processing_started_at = processingStartedAt;
                 this.scheduledTasks.set(task.id!, existingTask);
@@ -82,7 +98,7 @@ class InMemoryAdapter implements ITaskStorageAdapter<string> {
     async markTasksAsExecuted(tasks: CronTask<string>[]): Promise<void> {
         for (const task of tasks) {
             const existingTask = this.scheduledTasks.get(task.id!);
-            if (existingTask) {
+            if (existingTask && !existingTask.revision && ['scheduled','processing'].includes(existingTask.status)) {
                 existingTask.status = 'executed';
                 existingTask.execute_at = new Date();
                 if (task.execution_result !== undefined) {
@@ -94,13 +110,13 @@ class InMemoryAdapter implements ITaskStorageAdapter<string> {
     }
 
     async getTasksByIds(taskIds: string[]): Promise<CronTask<string>[]> {
-        return taskIds.map(id => this.scheduledTasks.get(id)).filter(Boolean) as CronTask<string>[];
+        return taskIds.map(id => this.scheduledTasks.get(id)).filter(Boolean).map(t => ({...t})) as CronTask<string>[];
     }
 
     async updateTasks(updates: Array<{ id: string; updates: Partial<CronTask<string>> }>): Promise<void> {
         for (const {id, updates: taskUpdates} of updates) {
             const task = this.scheduledTasks.get(id);
-            if (task) {
+            if (task && !task.revision) {
                 Object.assign(task, taskUpdates);
                 this.scheduledTasks.set(id, task);
             }
@@ -112,6 +128,7 @@ class InMemoryAdapter implements ITaskStorageAdapter<string> {
             const id = task.id || this.generateId();
             const existing = this.scheduledTasks.get(id);
             if (existing) {
+                if (existing.revision || !['scheduled','processing'].includes(existing.status)) continue;
                 Object.assign(existing, {
                     status: task.status,
                     execute_at: task.execute_at,
@@ -143,9 +160,8 @@ class InMemoryAdapter implements ITaskStorageAdapter<string> {
 
     async cleanupTasks(orphanedBefore: Date, expiredBefore: Date): Promise<void> {
         for (const [id, task] of Array.from(this.scheduledTasks.entries())) {
-            const shouldDelete =
-                (task.status === 'processing' && task.processing_started_at && task.processing_started_at < orphanedBefore) ||
-                (task.expires_at && task.expires_at < expiredBefore);
+            const shouldDelete = ['executed', 'discarded', 'expired'].includes(task.status) &&
+                task.expires_at && task.expires_at < expiredBefore;
 
             if (shouldDelete) {
                 this.scheduledTasks.delete(id);

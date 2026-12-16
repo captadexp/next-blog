@@ -1,7 +1,43 @@
 # @supergrowthai/mq
 
-A lightweight, dependency-injection based message queue library with multiple provider backends for distributed task
-processing.
+## Version 2
+
+Each transport assigns a delivery identity independent of the business task ID. Return an explicit outcome from every processor. Acknowledge only after the work or its retry record is durable.
+
+```ts
+import {acknowledgeAll} from '@supergrowthai/mq'
+
+queue.register('events')
+await queue.consumeMessagesStream('events', async (consumer, messages, signal) => {
+    await ingest(messages, signal)
+    return acknowledgeAll(messages)
+})
+```
+
+For partial results return `{acknowledged, retry}` with arrays of delivery IDs. Retry takes precedence for conflicting results. Missing acknowledgements remain unresolved. MongoDB and Prisma condition updates on the delivery token and live lease. InMemoryQueue requeues unresolved messages. ImmediateQueue rejects unresolved sends.
+
+Kinesis advances only through the contiguous resolved prefix. Supply `quarantineMalformed` to persist undecodable records by ID before advancing. Without successful persistence the record blocks checkpoint progress. Set `partition_key` or `defaultPartitionKey` for ordering. Otherwise routing uses message identity or a generated UUID.
+
+Kinesis checks ownership before delivery and checkpointing. Loss of the shard signals cancellation to the processor. Pass the signal through to downstream operations. Batch reads take a shard lease without advertising a streaming worker. The optional `processorTimeoutMs` sets a deadline for a whole streaming batch. Leave it unset when TQ owns the execution deadlines.
+
+See the [v2 rollout guide](../../docs/rfc-006-tq-mq-v2/README.md).
+
+## Kinesis resharding and shutdown
+
+Set the optional `minReadIntervalMs` on `KinesisQueue` or `KinesisShardRebalancer` to space logical `GetRecords` calls for each stream/shard. The first call is immediate; the interval is measured from call start, so fetch and processing time count toward it. Existing idle delays and throttle backoff still apply. The queue also applies the interval across batch-consumer calls. The value must be a non-negative integer; leaving it unset preserves existing polling behavior.
+
+The interval is local to the queue or rebalancer instance and does not survive process restart or lease transfer. It paces SDK `send` calls, not physical retry attempts made inside the AWS SDK. Those attempts count against Kinesis limits too. Configure the client's retry policy (for example, `maxAttempts: 1`) or use an attempt-level limiter when a strict request budget is required. Other readers share the shard's throughput.
+
+Shard discovery follows every `ListShards` page. A consumer drains a closed shard before recording a per-consumer completion marker in the configured checkpoint provider. By default, children become eligible once their listed parents have completed; `waitForParents: false` allows out-of-order consumption. Parents no longer present in Kinesis discovery are treated as expired. Existing sequence checkpoints remain unchanged.
+
+Checkpoint providers must support arbitrary string keys and persist the separate `:shard-end` marker for each stream/shard namespace. Existing sequence-only checkpoints are resumed and drained; they are not assumed complete. Missing or failed checkpoint reads do not prove completion. A Kinesis stream remains subject to its retention period.
+
+Shutdown stops acquisition and drains active consumers. Processors receive an abort signal and should propagate cancellation to downstream operations. A shutdown deadline bounds the caller's wait. Allow time to drain before terminating a worker.
+
+Observe `onShardEvent` for completion, repeated failure and lease loss. Publishing can partially succeed when a later request fails. Use stable event IDs and tolerate redelivery.
+
+<details>
+<summary>Archived v1 examples and interfaces</summary>
 
 ## Features
 
@@ -515,3 +551,5 @@ When `partition_key` is set, it overrides the default partition routing (which u
 ## License
 
 MIT
+
+</details>

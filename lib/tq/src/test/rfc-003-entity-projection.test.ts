@@ -5,7 +5,6 @@ import {TaskStore} from "../core/TaskStore.js";
 import {TaskQueuesManager} from "../core/TaskQueuesManager.js";
 import {InMemoryAdapter, CronTask} from "../adapters";
 import {InMemoryQueue, QueueName} from "@supergrowthai/mq";
-import {MemoryCacheProvider} from "memoose-js";
 import type {ISingleTaskNonParallel} from "../core/base/interfaces.js";
 import {
     IEntityProjectionProvider,
@@ -73,31 +72,26 @@ function createMockProvider(): IEntityProjectionProvider<string> & {
 function createStack(provider?: IEntityProjectionProvider<string>, config?: { includePayload?: boolean }) {
     const databaseAdapter = new InMemoryAdapter();
     const messageQueue = new InMemoryQueue();
-    const cacheProvider = new MemoryCacheProvider();
     const taskQueue = new TaskQueuesManager<string>(messageQueue);
     const taskStore = new TaskStore<string>(databaseAdapter);
 
-    const taskHandler = new TaskHandler<string>(
-        messageQueue, taskQueue, databaseAdapter, cacheProvider,
-        undefined, undefined,
-        {
+    const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter,
             entityProjection: provider,
             entityProjectionConfig: config ? {includePayload: config.includePayload} : undefined,
-        }
-    );
+        });
 
     const executor: ISingleTaskNonParallel<string, "entity-task"> = {
         multiple: false,
         parallel: false,
-        store_on_failure: true,
-        default_retries: 3,
+
+        retries: 3,
         onTask: async (task, actions) => {
             actions.success(task);
         },
     };
     taskQueue.register(queueName, "entity-task", executor);
 
-    return {databaseAdapter, messageQueue, cacheProvider, taskQueue, taskStore, taskHandler, executor};
+    return {databaseAdapter, messageQueue, taskQueue, taskStore, taskHandler, executor};
 }
 
 // ============ A. Type-level tests ============
@@ -201,9 +195,9 @@ describe("C. Processing projection", () => {
 
         // Simulate consuming via startConsumingTasks — we need to trigger the TaskRunner path
         // For unit testing, we directly use TaskRunner
-        const {taskQueue, taskStore, cacheProvider, messageQueue} = createStack(provider);
+        const {taskQueue, taskStore, messageQueue} = createStack(provider);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
             entityProjection: provider,
         });
@@ -211,7 +205,7 @@ describe("C. Processing projection", () => {
         const executor: ISingleTaskNonParallel<string, "entity-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (t, actions) => {
                 actions.success(t);
             },
@@ -230,9 +224,9 @@ describe("C. Processing projection", () => {
         const provider = createMockProvider();
         const {databaseAdapter} = createStack(provider);
 
-        const {taskQueue, taskStore, cacheProvider, messageQueue} = createStack(provider);
+        const {taskQueue, taskStore, messageQueue} = createStack(provider);
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
             entityProjection: provider,
         });
@@ -240,7 +234,7 @@ describe("C. Processing projection", () => {
         const executor: ISingleTaskNonParallel<string, "entity-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (t, actions) => {
                 actions.success(t);
             },
@@ -270,7 +264,7 @@ describe("D. Terminal projections", () => {
         const executor: ISingleTaskNonParallel<string, "entity-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.success(task, {receipt: "R-001"});
             },
@@ -383,7 +377,6 @@ describe("E. Provider failure tolerance", () => {
         const provider = createMockProvider();
         const {taskHandler} = createStack(provider);
 
-        // Discarded task: has entity but NO id (store_on_failure=false, no force_store)
         const task = makeEntityTask("", "order-1", "order", {
             id: undefined as any,
             retries: 0,
@@ -441,14 +434,13 @@ describe("F. Async path", () => {
         const provider = createMockProvider();
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
 
         const executor: ISingleTaskNonParallel<string, "entity-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             asyncConfig: {handoffTimeout: 50},
             onTask: async (task, actions) => {
                 await new Promise(r => setTimeout(r, 100)); // exceed handoff timeout
@@ -458,7 +450,7 @@ describe("F. Async path", () => {
         taskQueue.register(queueName, "entity-task", executor);
 
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
             entityProjection: provider,
         });
@@ -578,25 +570,20 @@ describe("I. Full pipeline", () => {
         const provider = createMockProvider();
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
 
         const executor: ISingleTaskNonParallel<string, "entity-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.success(task, {receipt: "R-100"});
             },
         };
         taskQueue.register(queueName, "entity-task", executor);
 
-        const taskHandler = new TaskHandler<string>(
-            messageQueue, taskQueue, databaseAdapter, cacheProvider,
-            undefined, undefined,
-            {entityProjection: provider},
-        );
+        const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter, entityProjection: provider});
 
         const taskId = databaseAdapter.generateId();
         const task = makeEntityTask(taskId, "order-e2e", "order");
@@ -612,7 +599,7 @@ describe("I. Full pipeline", () => {
         // Step 2: Consume and process (processing + executed projections)
         // We'll manually run the pipeline since startConsumingTasks is a streaming API
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
             entityProjection: provider,
         });
@@ -641,26 +628,21 @@ describe("I. Full pipeline", () => {
         const provider = createMockProvider();
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
 
         const executor: ISingleTaskNonParallel<string, "entity-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
-            default_retries: 0,
+
+            retries: 0,
             onTask: async (task, actions) => {
                 actions.fail(task, new Error("processing failed"));
             },
         };
         taskQueue.register(queueName, "entity-task", executor);
 
-        const taskHandler = new TaskHandler<string>(
-            messageQueue, taskQueue, databaseAdapter, cacheProvider,
-            undefined, undefined,
-            {entityProjection: provider},
-        );
+        const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter, entityProjection: provider});
 
         const taskId = databaseAdapter.generateId();
         const task = makeEntityTask(taskId, "order-fail-e2e", "order", {
@@ -675,7 +657,7 @@ describe("I. Full pipeline", () => {
 
         // Step 2: Run the task (processing)
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
             entityProjection: provider,
         });

@@ -1,21 +1,22 @@
+import {getEnvironmentQueueName, type BatchOutcome} from '@supergrowthai/mq';
+import {executionKey} from '../utils/task-id-gen';
+import {MatureTaskScheduler} from './MatureTaskScheduler';
+import {computeRetryDecision, retryPolicy} from './async/retry-utils';
+import type {ITaskLockProvider, TaskLease} from './locks';
+import type {IBaseExecutor} from './base/interfaces';
 import {TaskStore} from "./TaskStore.js";
-import {LockManager, Logger, LogLevel} from "@supergrowthai/utils"
+import {Logger, LogLevel} from "@supergrowthai/utils"
 import {TaskRunner} from "./TaskRunner.js";
 import {getEnabledQueues} from "./environment.js";
-import moment from "moment";
 import type {MessageConsumer} from "@supergrowthai/mq";
 import {IMessageQueue, QueueName} from "@supergrowthai/mq";
 import type {MessageMetadata} from "@supergrowthai/mq";
 import {ProcessedTaskResult} from "./task-processor-types.js";
 import {CronTask, ITaskStorageAdapter} from "../adapters";
-import type {CacheProvider} from "memoose-js";
 import {TaskQueuesManager} from "./TaskQueuesManager";
 import {IAsyncTaskManager} from "./async/async-task-manager";
-import type {AsyncTask} from "./TaskRunner.js";
 import {
-    DiscardedTaskInfo,
     ITaskNotificationProvider,
-    TaskErrorInfo,
     TaskQueueStats
 } from "./ITaskNotificationProvider.js";
 import type {
@@ -32,13 +33,26 @@ import type {IEntityProjectionProvider, EntityTaskProjection} from "./entity/IEn
 import {buildProjection, syncProjections} from "./entity/IEntityProjectionProvider.js";
 import {FlowMiddleware} from "./flow/FlowMiddleware.js";
 import * as os from "os";
+import {isDeepStrictEqual} from 'node:util';
 
-const METRICS_KEY_PREFIX = 'task_metrics:';
-const DISCARDED_TASKS_KEY = `${METRICS_KEY_PREFIX}discarded_tasks`;
 const STATS_THRESHOLD = parseInt(process.env.TQ_STATS_THRESHOLD || '1000');
 const FAILURE_THRESHOLD = parseInt(process.env.TQ_STATS_FAILURE_THRESHOLD || '100');
 const INSTANCE_ID = process.env.INSTANCE_ID || 'unknown';
+const DEFAULT_EXECUTION_TIMEOUT_MS = 600000;
 
+export interface TaskHandlerOptions<ID> extends TaskHandlerConfig {
+    messageQueue: IMessageQueue<ID>;
+    taskQueuesManager: TaskQueuesManager<ID>;
+    storage: ITaskStorageAdapter<ID>;
+    lockProvider?: ITaskLockProvider;
+    notificationProvider?: ITaskNotificationProvider;
+    asyncTaskManager?: IAsyncTaskManager<unknown, ID>;
+    queues?: Record<string, {concurrency?: number; batchSize?: number}>;
+    defaults?: Pick<IBaseExecutor<ID>, 'durable' | 'lock' | 'retries' | 'retryDelayMs'>;
+    pollIntervalMs?: number;
+    dispatchLeaseMs?: number;
+    shutdownTimeoutMs?: number;
+}
 
 export class TaskHandler<ID> {
     private readonly logger: Logger;
@@ -75,17 +89,53 @@ export class TaskHandler<ID> {
     // Consumer tracking (per consumer_id)
     private readonly consumerStatsMap = new Map<string, ConsumerStats & { started_at: Date }>();
 
-    constructor(
-        private messageQueue: IMessageQueue<ID>,
-        private taskQueuesManager: TaskQueuesManager<ID>,
-        private databaseAdapter: ITaskStorageAdapter<ID>,
-        private cacheAdapter: CacheProvider<any>,
-        private asyncTaskManager?: IAsyncTaskManager<ID>,
-        private notificationProvider?: ITaskNotificationProvider,
-        config?: TaskHandlerConfig
-    ) {
+    private readonly messageQueue: IMessageQueue<ID>;
+    private readonly taskQueuesManager: TaskQueuesManager<ID>;
+    private readonly databaseAdapter: ITaskStorageAdapter<ID>;
+    private readonly notificationProvider?: ITaskNotificationProvider;
+    private readonly scheduler: MatureTaskScheduler<ID>;
+    private closing?: Promise<void>;
+    private readonly stop = new AbortController();
+    private readonly queueLimits = new Map<QueueName, {concurrency?: number; batchSize?: number}>();
+    private readonly paused = new Set<QueueName>();
+    private readonly inFlight = new Set<Promise<unknown>>();
+    private readonly active = new Map<QueueName, Set<Promise<unknown>>>();
+    private readonly asyncCounts = new Map<string, number>();
+    private readonly consumers = new Set<QueueName>();
+
+    private readonly pollIntervalMs: number;
+    private readonly dispatchLeaseMs: number;
+    private readonly shutdownTimeoutMs: number;
+
+    constructor(private readonly options: TaskHandlerOptions<ID>) {
+        const {messageQueue, taskQueuesManager, storage: databaseAdapter} = options;
+        const {pollIntervalMs = 1000, dispatchLeaseMs = 30000, shutdownTimeoutMs = 30000} = options;
+        this.pollIntervalMs = pollIntervalMs;
+        this.dispatchLeaseMs = dispatchLeaseMs;
+        this.shutdownTimeoutMs = shutdownTimeoutMs;
+        this.messageQueue = messageQueue;
+        this.taskQueuesManager = taskQueuesManager;
+        this.databaseAdapter = databaseAdapter;
+        this.notificationProvider = options.notificationProvider;
+        this.config = options;
+        this.scheduler = new MatureTaskScheduler(databaseAdapter,
+            task => messageQueue.addMessages(task.queue_id, [task]),
+            task => this.finalize(task),
+            (type, task, error) => this.event(type, task, error),
+            dispatchLeaseMs);
+        const {queues = {}} = options;
+        for (const [name, limits] of Object.entries(queues)) {
+            this.queueLimits.set(getEnvironmentQueueName(name as QueueName), limits);
+            for (const n of [limits.concurrency, limits.batchSize]) {
+                if (n !== undefined && (!Number.isSafeInteger(n) || n < 1)) throw new Error('Invalid queue capacity');
+            }
+        }
+        for (const n of [options.pollIntervalMs, options.dispatchLeaseMs, options.shutdownTimeoutMs,
+            ...(typeof options.defaults?.durable === 'object' ? [options.defaults.durable.executionTimeoutMs, options.defaults.durable.leaseTimeoutMs] : []),
+            ...(typeof options.defaults?.lock === 'object' ? [options.defaults.lock.ttlMs] : [])]) {
+            if (n !== undefined && (!Number.isSafeInteger(n) || n < 1)) throw new Error('Invalid scheduler interval');
+        }
         this.logger = new Logger('TaskHandler', LogLevel.INFO);
-        this.config = config || {};
 
         // Initialize worker identity
         this.workerId = `${os.hostname()}-${process.pid}-${Date.now()}`;
@@ -111,7 +161,7 @@ export class TaskHandler<ID> {
             messageQueue,
             taskQueue: taskQueuesManager,
             taskStore: this.taskStore,
-            cacheProvider: this.cacheAdapter,
+
             generateId: databaseAdapter.generateId.bind(databaseAdapter),
             lifecycleProvider: this.config.lifecycleProvider,
             lifecycleConfig: this.config.lifecycle,
@@ -171,309 +221,175 @@ export class TaskHandler<ID> {
         return task;
     }
 
+    private policy(task: CronTask<ID>): Partial<IBaseExecutor<ID>> {
+        const executor = this.taskQueuesManager.getExecutor(task.queue_id, task.type);
+        return {...this.options.defaults, ...executor};
+    }
+
+    private event(type: Parameters<NonNullable<ITaskLifecycleProvider['onReliabilityEvent']>>[0]['type'], task: CronTask<ID>, error?: unknown) {
+        this.emitLifecycleEvent(this.lifecycleProvider?.onReliabilityEvent, {
+            type, queue: task.queue_id, id: String(task.id), attempt: task.attempt_count ?? 0, error
+        });
+    }
+
+    private requireFlowSupport(task: CronTask<ID>) {
+        if (task.metadata?.flow_meta && !this.flowMiddleware) throw new Error('Flow barrier provider required');
+    }
+
     async addTasks(tasks: CronTask<ID>[]) {
-        // Validate log_context on all tasks (RFC-005)
-        tasks = tasks.map(t => this.validateLogContext(t));
+        await this.submit(tasks);
+    }
 
-        const diffedItems = tasks.reduce(
-            (acc, {force_store, ...task}) => {
-                const currentTime = new Date();
-                const executeTime = task.execute_at;
-                const timeDifference = (executeTime.getTime() - currentTime.getTime()) / 1000 / 60;
-
-                const queue = task.queue_id;
-                if (timeDifference > 2) {
-                    // Future task — persist to DB, mature processor will pick it up later
-                    acc.future[queue] = acc.future[queue] || [];
-                    acc.future[queue].push(task);
-                } else if (force_store) {
-                    // Immediate but force_store — persist to DB AND send to MQ now
-                    acc.forceStoreImmediate[queue] = acc.forceStoreImmediate[queue] || [];
-                    acc.forceStoreImmediate[queue].push(task);
-                } else {
-                    // Immediate — send to MQ only
-                    acc.immediate[queue] = acc.immediate[queue] || [];
-                    acc.immediate[queue].push(task);
-                }
-
-                return acc;
-            },
-            {
-                future: {} as { [key in QueueName]: CronTask<ID>[] },
-                immediate: {} as { [key in QueueName]: CronTask<ID>[] },
-                forceStoreImmediate: {} as { [key in QueueName]: CronTask<ID>[] },
-            }
-        );
-
-        const iQueues = Object.keys(diffedItems.immediate) as unknown as QueueName[];
-        for (let i = 0; i < iQueues.length; i++) {
-            const queue = iQueues[i];
-            const queueTasks: CronTask<ID>[] = diffedItems.immediate[queue]
-                .map((task) => {
-                    const executor = this.taskQueuesManager.getExecutor(task.queue_id, task.type);
-                    const shouldStoreOnFailure = executor?.store_on_failure ?? false;
-                    const id = shouldStoreOnFailure ? {id: this.databaseAdapter.generateId(),} : {}
-                    const partitionKey = executor?.getPartitionKey?.(task);
-                    return ({...id, ...task, ...(partitionKey ? {partition_key: partitionKey} : {})});
-                });
-
-            // RFC-003: Write 'scheduled' projections BEFORE addMessages to prevent
-            // terminal projection overwrite in immediate/synchronous execution mode.
-            if (this.entityProjectionProvider) {
-                try {
-                    const includePayload = this.config.entityProjectionConfig?.includePayload;
-                    const entityProjections = queueTasks
-                        .filter(t => t.entity)
-                        .map(t => buildProjection(t, 'scheduled', {includePayload}))
-                        .filter((p): p is EntityTaskProjection => p !== null);
-                    await syncProjections(entityProjections, this.entityProjectionProvider, this.logger);
-                } catch (err) {
-                    this.logger.error(`[TQ] Entity projection failed (non-fatal): ${err}`);
-                }
-            }
-
-            await this.messageQueue.addMessages(queue, queueTasks as unknown as CronTask<ID>[]);
-
-            // Emit onTaskScheduled for each task
-            if (this.lifecycleProvider?.onTaskScheduled) {
-                for (const task of queueTasks) {
-                    this.emitLifecycleEvent(
-                        this.lifecycleProvider.onTaskScheduled,
-                        this.buildTaskContext(task)
-                    );
-                }
-            }
+    private async submitOnce(task: CronTask<ID>, origin: string) {
+        if (task.id == null) throw new Error('Recoverable submission requires a task ID');
+        this.requireFlowSupport(task);
+        const matches = (existing: CronTask<ID>) => existing.origin_id === origin &&
+            existing.queue_id === getEnvironmentQueueName(task.queue_id) && existing.type === task.type;
+        const [existing] = await this.databaseAdapter.getTasksByIds([task.id]);
+        if (existing) {
+            if (!matches(existing)) throw new Error('Conflicting durable task identity');
+            return;
         }
-
-        // force_store + immediate: persist to Task DB as 'processing', then send to MQ.
-        // DB status = 'processing': prevents the mature task poller from re-enqueuing.
-        // MQ status = 'scheduled':  DB-backed MQ adapters (MongoDB, Prisma) only consume
-        //   messages with status:'scheduled', so the MQ copy must use that status.
-        // TODO(D1): Apply getPartitionKey here too (same as immediate path above).
-        //   Currently forceStoreImmediate tasks skip partition key enrichment.
-        const fsQueues = Object.keys(diffedItems.forceStoreImmediate) as unknown as QueueName[];
-        for (let i = 0; i < fsQueues.length; i++) {
-            const queue = fsQueues[i];
-            const queueTasks: CronTask<ID>[] = diffedItems.forceStoreImmediate[queue]
-                .map((task) => {
-                    const id = task.id ? {} : {id: this.databaseAdapter.generateId()};
-                    return ({...id, ...task, status: 'processing', processing_started_at: new Date()});
-                });
-
-            await this.taskStore.addTasksToScheduled(queueTasks);
-
-            // RFC-003: Write 'scheduled' projections BEFORE addMessages to prevent
-            // terminal projection overwrite in immediate/synchronous execution mode.
-            if (this.entityProjectionProvider) {
-                try {
-                    const includePayload = this.config.entityProjectionConfig?.includePayload;
-                    const entityProjections = queueTasks
-                        .filter(t => t.entity)
-                        .map(t => buildProjection(t, 'scheduled', {includePayload}))
-                        .filter((p): p is EntityTaskProjection => p !== null);
-                    await syncProjections(entityProjections, this.entityProjectionProvider, this.logger);
-                } catch (err) {
-                    this.logger.error(`[TQ] Entity projection failed (non-fatal): ${err}`);
-                }
-            }
-
-            // Send to MQ with 'scheduled' status — DB-backed adapters (MongoDB, Prisma) filter
-            // by status:'scheduled', so the message must use that status for consumption.
-            // The Task DB retains status:'processing' to block the mature poller.
-            const mqTasks = queueTasks.map(t => ({...t, status: 'scheduled' as const}));
-            try {
-                await this.messageQueue.addMessages(queue, mqTasks as unknown as CronTask<ID>[]);
-            } catch (mqError) {
-                // MQ failed after DB write - reset to 'scheduled' so mature poller can pick up
-                this.logger.error(`MQ write failed for forceStoreImmediate tasks, resetting to scheduled: ${mqError}`);
-                const taskIds = queueTasks.map(t => t.id).filter(Boolean) as ID[];
-                if (taskIds.length > 0) {
-                    await this.databaseAdapter.updateTasks(
-                        taskIds.map(id => ({id, updates: {status: 'scheduled' as const}}))
-                    ).catch(resetErr => {
-                        this.logger.error(`Failed to reset tasks to scheduled after MQ failure: ${resetErr}`);
-                    });
-                }
-                throw mqError;
-            }
-
-            // Emit onTaskScheduled for each task
-            if (this.lifecycleProvider?.onTaskScheduled) {
-                for (const task of queueTasks) {
-                    this.emitLifecycleEvent(
-                        this.lifecycleProvider.onTaskScheduled,
-                        this.buildTaskContext(task)
-                    );
-                }
-            }
-        }
-
-        const fQueues = Object.keys(diffedItems.future) as unknown as QueueName[];
-        for (let i = 0; i < fQueues.length; i++) {
-            const queue = fQueues[i];
-            const queueTasks: CronTask<ID>[] = diffedItems.future[queue]
-                .map((task) => {
-                    const executor = this.taskQueuesManager.getExecutor(task.queue_id, task.type);
-                    const shouldStoreOnFailure = executor?.store_on_failure ?? false;
-                    const id = shouldStoreOnFailure ? {id: this.databaseAdapter.generateId(),} : {}
-                    return ({...id, ...task});
-                });
-            await this.taskStore.addTasksToScheduled(queueTasks);
-
-            // RFC-003: Write 'scheduled' projections for future tasks after DB persistence.
-            if (this.entityProjectionProvider) {
-                try {
-                    const includePayload = this.config.entityProjectionConfig?.includePayload;
-                    const entityProjections = queueTasks
-                        .filter(t => t.entity)
-                        .map(t => buildProjection(t, 'scheduled', {includePayload}))
-                        .filter((p): p is EntityTaskProjection => p !== null);
-                    await syncProjections(entityProjections, this.entityProjectionProvider, this.logger);
-                } catch (err) {
-                    this.logger.error(`[TQ] Entity projection failed (non-fatal): ${err}`);
-                }
-            }
-
-            // Emit onTaskScheduled for each task
-            if (this.lifecycleProvider?.onTaskScheduled) {
-                for (const task of queueTasks) {
-                    this.emitLifecycleEvent(
-                        this.lifecycleProvider.onTaskScheduled,
-                        this.buildTaskContext(task)
-                    );
-                }
-            }
+        try {
+            await this.submit([{...task, durable: true}], origin);
+        } catch (error) {
+            const [saved] = await this.databaseAdapter.getTasksByIds([task.id]);
+            if (!saved || !matches(saved)) throw error;
         }
     }
 
-    // TODO(P2): Wrap retry upsert → new tasks → mark failed → mark success in a
-    //   transaction. If an intermediate step fails, tasks can be lost or re-executed
-    //   after 2-day stale recovery. Reorder to mark success first as a quick win.
-    async postProcessTasks({
-                               failedTasks: failedTasksRaw,
-                               newTasks,
-                               successTasks
-                           }: ProcessedTaskResult<ID>) {
-        const tasksToRetry: CronTask<ID>[] = [];
-        const finalFailedTasks: CronTask<ID>[] = [];
-        const discardedTasks: CronTask<ID>[] = [];
-
-        // Maximum retry delay cap to prevent unbounded delays
-        const MAX_RETRY_DELAY_MS = 5 * 60 * 1000; // 5 minutes
-
-        for (const task of failedTasksRaw) {
-            const taskRetryCount = (task.execution_stats && typeof task.execution_stats.retry_count === 'number') ? task.execution_stats.retry_count : 0;
-            const taskRetryAfter = Math.max(task.retry_after || 2000, 0);
-            const calculatedDelay = taskRetryAfter * Math.pow(taskRetryCount + 1, 2);
-            const retryAfter = Math.min(calculatedDelay, MAX_RETRY_DELAY_MS);
-            const executeAt = Date.now() + retryAfter;
-            const maxRetries = this.getRetryCount(task);
-
-            if (task.id && taskRetryCount < maxRetries) {
-                tasksToRetry.push({
-                    ...task,
-                    status: 'scheduled',
-                    execute_at: new Date(executeAt),
-                    execution_stats: {
-                        ...(task.execution_stats || {}),
-                        retry_count: taskRetryCount + 1
-                    }
-                });
-            } else if (task.id) {
-                finalFailedTasks.push(task);
-            } else if (taskRetryCount < maxRetries) {
-                const shouldStoreOnFailure = this.taskQueuesManager.getExecutor(task.queue_id, task.type)?.store_on_failure;
-                if (shouldStoreOnFailure) {
-                    tasksToRetry.push({
-                        ...task,
-                        id: this.databaseAdapter.generateId(),
-                        status: 'scheduled',
-                        execute_at: new Date(executeAt),
-                        execution_stats: {
-                            ...(task.execution_stats || {}),
-                            retry_count: taskRetryCount + 1
-                        }
-                    });
-                } else {
-                    await this.addTasks([{
-                        ...task,
-                        status: 'scheduled',
-                        execute_at: new Date(executeAt),
-                        execution_stats: {
-                            ...(task.execution_stats || {}),
-                            retry_count: taskRetryCount + 1
-                        }
-                    }]);
-                }
-            } else {
-                discardedTasks.push(task);
-                this.logger.info(`Discarding task of type ${task.type} after ${taskRetryCount} retries`);
-
-                // Emit onTaskExhausted for discarded tasks
-                if (this.lifecycleProvider?.onTaskExhausted) {
-                    const ctx = this.buildTaskContext(task);
-                    const errorMessage = task.execution_stats?.last_error as string || 'Task exhausted all retries';
-                    this.emitLifecycleEvent(
-                        this.lifecycleProvider.onTaskExhausted,
-                        {
-                            ...ctx,
-                            timing: {
-                                queued_duration_ms: 0,
-                                processing_duration_ms: 0,
-                                total_duration_ms: Date.now() - (task.created_at?.getTime() || Date.now())
-                            },
-                            error: new Error(errorMessage),
-                            total_attempts: taskRetryCount + 1
-                        }
-                    );
-                }
+    private async submit(tasks: CronTask<ID>[], origin?: string) {
+        const batches = new Map<QueueName, CronTask<ID>[]>();
+        const scheduled: CronTask<ID>[] = [];
+        const prepared: CronTask<ID>[] = [];
+        for (const raw of tasks) {
+            this.requireFlowSupport(raw);
+            const task = this.validateLogContext(raw);
+            const policy = this.policy(task);
+            const durable = !!(policy.durable || task.durable || task.metadata?.flow_meta);
+            const persist = durable || task.execute_at.getTime() > Date.now();
+            const retry = retryPolicy(task, policy);
+            if (!Number.isFinite(task.execute_at.getTime())) throw new Error('Invalid execution date');
+            const next: CronTask<ID> = {
+                ...task, id: task.id ?? this.databaseAdapter.generateId(),
+                queue_id: getEnvironmentQueueName(task.queue_id), status: 'scheduled',
+                durable,
+                ...(task.retries != null || policy.retries != null ? {retries: retry.retries} : {}),
+                ...(task.retry_after != null || policy.retryDelayMs != null ? {retry_after: retry.retry_after} : {}),
+                partition_key: policy.getPartitionKey?.(task) ?? task.partition_key,
+                ...(persist ? {revision: crypto.randomUUID(), attempt_count: 0} : {})
+            };
+            if (origin) next.origin_id = origin;
+            else delete next.origin_id;
+            delete next.dispatch_id;
+            delete next.delivery_id;
+            delete next.attempt_id;
+            delete next.lease_until;
+            delete next.deadline;
+            delete next.quarantined_at;
+            delete next.pending_children;
+            delete next.join_id;
+            prepared.push(next);
+            if (persist) scheduled.push(next);
+            else {
+                const batch = batches.get(next.queue_id) ?? [];
+                batch.push(next);
+                batches.set(next.queue_id, batch);
             }
         }
-
-        if (discardedTasks.length > 0) {
-            await this.trackDiscardedTasks(discardedTasks.length);
+        if (scheduled.length) await this.databaseAdapter.scheduleTasks(scheduled);
+        if (this.entityProjectionProvider) {
+            const projections = prepared.map(task => buildProjection(task, 'scheduled', {
+                includePayload: this.config.entityProjectionConfig?.includePayload
+            })).filter(p => p !== null);
+            await syncProjections(projections, this.entityProjectionProvider, this.logger);
         }
-
-        if (tasksToRetry.length > 0) {
-            // Persist to DB with 'processing' status to block processMatureTasks from
-            // double-picking. Follows the same pattern as forceStoreImmediate (line ~236).
-            const dbRetryTasks = tasksToRetry.map(t => ({
-                ...t,
-                status: 'processing' as const,
-                processing_started_at: new Date()
-            }));
-            await this.taskStore.updateTasksForRetry(dbRetryTasks);
-
-            // Re-enqueue to MQ so consumers can pick them up without waiting for
-            // the processMatureTasks polling loop. DB-backed MQ adapters (MongoDB,
-            // Prisma) gate on execute_at, so future-timed retries wait until ready.
-            // ImmediateQueue and Kinesis execute immediately (backoff not enforced
-            // at MQ layer — acceptable for test/stream modes).
-            const retryByQueue = new Map<QueueName, CronTask<ID>[]>();
-            for (const task of tasksToRetry) {
-                const queue = task.queue_id as QueueName;
-                if (!retryByQueue.has(queue)) retryByQueue.set(queue, []);
-                retryByQueue.get(queue)!.push(task);
-            }
-            for (const [queue, retryQueueTasks] of retryByQueue) {
-                try {
-                    await this.messageQueue.addMessages(queue, retryQueueTasks as unknown as CronTask<ID>[]);
-                } catch (mqErr) {
-                    // MQ failed — DB still has status:'processing'. Stale recovery
-                    // (2-day timeout) will reset to 'scheduled' as a last resort.
-                    this.logger.error(`[TQ] Failed to re-enqueue retry tasks to MQ (stale recovery will handle): ${mqErr}`);
-                }
+        for (const [queue, batch] of batches) await this.messageQueue.addMessages(queue, batch);
+        for (const task of scheduled) {
+            if (task.execute_at <= new Date() && !this.paused.has(task.queue_id) &&
+                !(this.messageQueue.name() === 'immediate' && this.active.get(task.queue_id)?.size)) {
+                try { await this.scheduler.dispatch(task); }
+                catch (error) { this.event('dispatch_failed', task, error); }
             }
         }
-
-        if (finalFailedTasks.length > 0) {
-            await this.taskStore.markTasksAsFailed(finalFailedTasks);
+        if (this.lifecycleProvider?.onTaskScheduled) for (const task of prepared) {
+            this.emitLifecycleEvent(this.lifecycleProvider.onTaskScheduled, this.buildTaskContext(task));
         }
+    }
 
-        if (successTasks.length > 0) {
-            await this.taskStore.markTasksAsSuccess(successTasks);
+    private async finalize(row: CronTask<ID>) {
+        this.requireFlowSupport(row);
+        const owned = {...row, revision: crypto.randomUUID(), lease_until: new Date(Date.now() + this.dispatchLeaseMs),
+            ...(row.metadata?.flow_meta ? {join_id: row.join_id ?? this.databaseAdapter.generateId()} : {})};
+        if (!await this.databaseAdapter.transition(row, {revision: owned.revision, lease_until: owned.lease_until, ...(owned.join_id != null ? {join_id: owned.join_id} : {})}, 'expired')) return;
+        const failed = !!row.quarantined_at;
+        const terminal = {...owned, status: failed ? 'quarantined' as const : 'executed' as const};
+        await this.emitResults(failed ? [] : [terminal], failed ? [terminal] : []);
+        if (row.pending_children?.length) {
+            if (!row.attempt_id) throw new Error('Missing child submission lineage');
+            for (const [index, child] of row.pending_children.entries()) {
+                await this.submitOnce({...child, execute_at: new Date(child.execute_at)}, `child:${row.attempt_id}:${index}`);
+            }
         }
+        if (await this.databaseAdapter.transition(owned, {
+            status: terminal.status, revision: crypto.randomUUID(), pending_children: []
+        }, 'live') && failed) this.event('quarantined', row);
+    }
 
+    private async finish(task: CronTask<ID>, success: boolean, children: CronTask<ID>[]) {
+        const policy = retryPolicy(task, this.policy(task));
+        const decision = success ? undefined : computeRetryDecision({...task, ...policy}, policy.retries);
+        const retry = decision?.retryTask;
+        const now = new Date();
+        const patch: Partial<CronTask<ID>> = {
+            revision: crypto.randomUUID(), dispatch_id: crypto.randomUUID(),
+            status: retry ? 'scheduled' : 'finalizing',
+            execution_stats: retry?.execution_stats ?? task.execution_stats,
+            execution_result: task.execution_result,
+            execute_at: retry?.execute_at ?? now, lease_until: now,
+            ...(success || retry ? {} : {quarantined_at: now}),
+            pending_children: children.map(child => ({...child, id: child.id ?? this.databaseAdapter.generateId()}))
+        };
+        const row = Object.assign({}, task, patch);
+        if (task.attempt_id) {
+            if (!await this.databaseAdapter.transition(task, patch, 'live')) throw new Error('Execution lease lost');
+        } else {
+            row.id ??= this.databaseAdapter.generateId();
+            row.attempt_count = 1;
+            row.durable = true;
+            row.queue_id = getEnvironmentQueueName(row.queue_id);
+            Object.assign(row, policy);
+            try { await this.databaseAdapter.scheduleTasks([row]); }
+            catch (error) {
+                const [existing] = await this.databaseAdapter.getTasksByIds([row.id]);
+                if (!row.delivery_id || !existing?.delivery_id || existing.queue_id !== row.queue_id || existing.type !== row.type) throw error;
+                if (existing.delivery_id !== row.delivery_id && !isDeepStrictEqual(existing.payload, row.payload)) throw error;
+                return;
+            }
+        }
+        if (retry) this.event('retry', row);
+        else await this.finalize(row);
+    }
+
+    async postProcessTasks({failedTasks, newTasks, successTasks}: ProcessedTaskResult<ID>) {
+        for (const task of newTasks) this.requireFlowSupport(task);
+        const standard: CronTask<ID>[] = [];
+        let children = newTasks;
+        for (const task of successTasks) {
+            if (task.attempt_id) {
+                await this.finish(task, true, children);
+                children = [];
+            } else standard.push(task);
+        }
+        for (const task of failedTasks) await this.finish(task, false, []);
+        if (standard.length) await this.emitResults(standard, []);
+        if (children.length) {
+            const immediate = this.messageQueue.name() === 'immediate';
+            await this.addTasks(immediate ? children.map(child => ({...child, durable: true})) : children);
+        }
+    }
+
+    private async emitResults(successTasks: CronTask<ID>[], finalFailedTasks: CronTask<ID>[]) {
         // RFC-003: Emit terminal entity projections
         if (this.entityProjectionProvider) {
             try {
@@ -498,19 +414,6 @@ export class TaskHandler<ID> {
                     if (p) terminalProjections.push(p);
                 }
 
-                // Discarded tasks (no id, exhausted retries) → 'failed'
-                for (const task of discardedTasks) {
-                    try {
-                        const p = buildProjection(task, 'failed', {
-                            includePayload,
-                            error: task.execution_stats?.last_error as string || 'Task exhausted all retries',
-                        });
-                        if (p) terminalProjections.push(p);
-                    } catch (projErr) {
-                        this.logger.error(`[TQ] Entity projection build failed (non-fatal): ${projErr}`);
-                    }
-                }
-
                 await syncProjections(terminalProjections, this.entityProjectionProvider, this.logger);
             } catch (err) {
                 this.logger.error(`[TQ] Entity projection failed (non-fatal): ${err}`);
@@ -519,183 +422,367 @@ export class TaskHandler<ID> {
 
         // RFC-002: Flow middleware — process completed tasks for barrier tracking and join dispatch
         if (this.flowMiddleware) {
-            try {
-                const flowResult = await this.flowMiddleware.onPostProcess({successTasks, failedTasks: finalFailedTasks});
+            const pending = successTasks[0] ?? finalFailedTasks[0];
+            const owner = pending?.join_id?.toString();
+            const flowResult = await this.flowMiddleware.onPostProcess({successTasks, failedTasks: finalFailedTasks, owner});
 
-                // Sync flow entity projections
-                if (flowResult.projections.length > 0 && this.entityProjectionProvider) {
-                    await syncProjections(flowResult.projections, this.entityProjectionProvider, this.logger);
-                }
-
-                // Dispatch join tasks
-                if (flowResult.joinTasks.length > 0) {
-                    await this.addTasks(flowResult.joinTasks);
-                }
-            } catch (err) {
-                this.logger.error(`[TQ] Flow middleware failed (non-fatal): ${err}`);
+            if (flowResult.projections.length > 0 && this.entityProjectionProvider) {
+                await syncProjections(flowResult.projections, this.entityProjectionProvider, this.logger);
             }
-        }
 
-        // Dispatch new tasks (executor-spawned child tasks)
-        if (newTasks.length > 0) {
-            await this.addTasks(newTasks);
+            if (flowResult.joinTasks.length > 0) {
+                for (const join of flowResult.joinTasks) {
+                    if (pending?.join_id != null && owner) {
+                        join.id = pending.join_id;
+                        this.event('join_pending', pending);
+                        await this.submitOnce(join, `join:${owner}`);
+                        const flowId = join.metadata?.flow_meta?.flow_id;
+                        if (!this.config.flowBarrierProvider || typeof flowId !== 'string') throw new Error('Invalid join context');
+                        await this.config.flowBarrierProvider.confirmJoin(flowId, owner);
+                    } else await this.addTasks([join]);
+                }
+            }
         }
     }
 
-    startConsumingTasks(streamName: QueueName, abortSignal?: AbortSignal) {
-        return this.messageQueue.consumeMessagesStream(streamName, async (id, tasks) => {
-            if (abortSignal?.aborted) {
-                this.logger.info(`AbortSignal detected, skipping processing of ${tasks.length} tasks for stream ${streamName}`);
-                return {failedTasks: [], newTasks: [], successTasks: [], asyncTasks: [], ignoredTasks: []};
-            }
-
-            const batchStartTime = Date.now();
-            const taskTypes = [...new Set(tasks.map(t => t.type))];
-
-            // Lazy consumer registration — emit onConsumerStarted on first batch
-            this.registerConsumerIfNew(id, streamName);
-
-            // Emit batch started
-            if (this.workerProvider?.onBatchStarted) {
-                this.emitLifecycleEvent(
-                    this.workerProvider.onBatchStarted,
-                    {
-                        ...this.buildWorkerInfo(),
-                        batch_size: tasks.length,
-                        task_types: taskTypes
-                    }
-                );
-            }
-
-            this.logger.debug(`Processing ${tasks.length} tasks for stream ${streamName}`);
-            const {
-                failedTasks,
-                newTasks,
-                successTasks,
-                asyncTasks,
-                ignoredTasks,
-                flowProjections
-            } = await this.taskRunner.run(id, tasks, this.asyncTaskManager, abortSignal)
-                .catch(err => {
-                    this.logger.error("Failed to execute tasks, returning all as failed for retry:", err);
-                    return {
-                        failedTasks: tasks as CronTask<ID>[],
-                        newTasks: [] as CronTask<ID>[],
-                        successTasks: [] as CronTask<ID>[],
-                        asyncTasks: [] as AsyncTask<ID>[],
-                        ignoredTasks: [] as CronTask<ID>[],
-                        flowProjections: [] as EntityTaskProjection[]
-                    }
-                });
-
-            if (asyncTasks.length > 0 && !this.asyncTaskManager) {
-                throw new Error("Async tasks detected but AsyncTaskManager not initialized!");
-            }
-            if (asyncTasks.length > 0) {
-                this.logger.info(`Handling ${asyncTasks.length} async tasks for stream ${streamName}`);
-                for (const asyncTask of asyncTasks) {
-                    // Get per-task timeout from executor's asyncConfig
-                    const executor = this.taskQueuesManager.getExecutor(asyncTask.task.queue_id, asyncTask.task.type);
-                    const taskTimeout = executor?.asyncConfig?.handoffTimeout
-                        ? executor.asyncConfig.handoffTimeout * 2
-                        : undefined;
-
-                    const accepted = this.asyncTaskManager!.handoffTask(asyncTask.task, asyncTask.promise, taskTimeout);
-                    if (!accepted) {
-                        this.logger.warn(`Async queue full, requeueing task ${asyncTask.task.id} with 30s delay`);
-                        await this.addTasks([{
-                            ...asyncTask.task,
-                            execute_at: new Date(Date.now() + 30000)
-                        }]);
-                    }
-                }
-            }
-
-            if (ignoredTasks.length > 0) {
-                this.logger.warn(`Storing ${ignoredTasks.length} ignored tasks with no executor for stream ${streamName}`);
-                await this.taskStore.markTasksAsIgnored(ignoredTasks)
-                    .catch(err => {
-                        this.logger.error("Failed to mark tasks as ignored", err)
-                    });
-            }
-
-            // RFC-002: Sync flow projections from startFlow calls (processing status, task_id = flow_id)
-            if (this.entityProjectionProvider && flowProjections?.length > 0) {
-                await syncProjections(flowProjections, this.entityProjectionProvider, this.logger);
-            }
-
-            await this.postProcessTasks({failedTasks, newTasks, successTasks})
-                .catch(err => {
-                    this.logger.error("Failed to postProcessTasks", err)
-                    throw err;
-                })
-
-            if (!this.queueStats.has(streamName)) {
-                this.queueStats.set(streamName, {
-                    success: 0,
-                    failed: 0,
-                    async: 0,
-                    ignored: 0
-                });
-            }
-            const stats = this.queueStats.get(streamName)!;
-            stats.success += successTasks.length;
-            stats.failed += failedTasks.length;
-            stats.async += asyncTasks.length;
-            stats.ignored += ignoredTasks.length;
-
-            await this.reportQueueStats(streamName);
-
-            // Update worker stats
-            const batchDuration = Date.now() - batchStartTime;
-            this.updateWorkerStats(successTasks.length, failedTasks.length, batchDuration);
-
-            // Update per-consumer stats
-            this.updateConsumerStats(id, successTasks.length, failedTasks.length);
-
-            // Emit batch completed
-            if (this.workerProvider?.onBatchCompleted) {
-                this.emitLifecycleEvent(
-                    this.workerProvider.onBatchCompleted,
-                    {
-                        ...this.buildWorkerInfo(),
-                        batch_size: tasks.length,
-                        succeeded: successTasks.length,
-                        failed: failedTasks.length,
-                        duration_ms: batchDuration
-                    }
-                );
-            }
-
-            this.logger.debug(`Completed processing for stream ${streamName}: ${successTasks.length} succeeded, ${failedTasks.length} failed, ${newTasks.length} new tasks, ${ignoredTasks.length} ignored`);
-            return {failedTasks, newTasks, successTasks, asyncTasks, ignoredTasks};
-        }, abortSignal);
+    private limits(queue: QueueName) {
+        const {concurrency = 1, batchSize = 10000} = {...this.queueLimits.get(queue)};
+        return {concurrency, batchSize};
     }
 
-    taskProcessServer(abortSignal?: AbortSignal) {
-        const queues = getEnabledQueues();
-        this.enabledQueues = queues;
-
-        // Emit worker started event
-        if (!this.workerStarted) {
-            this.workerStarted = true;
-            this.emitWorkerStarted();
-            this.startHeartbeat();
+    private async withCapacity<T>(queue: QueueName, signal: AbortSignal, fn: () => Promise<T>) {
+        const {concurrency} = this.limits(queue);
+        let active = this.active.get(queue);
+        if (!active) {
+            active = new Set();
+            this.active.set(queue, active);
         }
-
-        for (let i = 0; i < queues.length; i++) {
-            this.logger.info(`Starting consumer for queue: ${queues[i]}`);
-            this.startConsumingTasks(queues[i], abortSignal);
+        while (active.size >= concurrency && !signal.aborted) {
+            await Promise.race(active).catch(() => {});
         }
-        this.logger.info('Starting mature tasks processor');
-        this.processMatureTasks(abortSignal);
+        if (signal.aborted || this.paused.has(queue)) throw new Error('Queue stopped');
+        const work = Promise.resolve().then(fn);
+        active.add(work);
+        try { return await work; }
+        finally { active.delete(work); }
+    }
 
-        // Handle worker shutdown
-        abortSignal?.addEventListener('abort', () => {
-            this.stopHeartbeat();
-            this.emitAllConsumersStopped('shutdown');
-            this.emitWorkerStopped('shutdown');
+    private async drainCancelled(run: Promise<unknown>) {
+        const signal = this.stop.signal;
+        if (signal.aborted) return;
+        let stop!: () => void;
+        const shutdown = new Promise<void>(resolve => { stop = resolve; });
+        signal.addEventListener('abort', stop, {once: true});
+        try { await Promise.race([run, shutdown]); }
+        finally { signal.removeEventListener('abort', stop); }
+    }
+
+    private async execute(id: string, tasks: CronTask<ID>[], signal: AbortSignal) {
+        const startedAt = Date.now();
+        const first = tasks[0];
+        const policy = this.policy(first);
+        if (!first.dispatch_id && (policy.durable || first.durable || first.metadata?.flow_meta)) {
+            await this.submitOnce(first, `delivery:${first.delivery_id}`);
+            return true;
+        }
+        const durable = typeof policy.durable === 'object' ? policy.durable : {};
+        const {leaseTimeoutMs: ttl = 30000, executionTimeoutMs: timeout = DEFAULT_EXECUTION_TIMEOUT_MS} = durable;
+        const controller = new AbortController();
+        const asyncKey = JSON.stringify([first.queue_id, first.type]);
+        let releaseSlot: (() => void) | undefined;
+        const combined = AbortSignal.any([signal, controller.signal]);
+        const timers: ReturnType<typeof setInterval>[] = [];
+        let lock: TaskLease | null = null;
+        const heartbeat = (ttl: number, renew: () => Promise<boolean>, signal: AbortSignal) => {
+            let renewing = false;
+            timers.push(setInterval(async () => {
+                if (renewing || signal.aborted) return;
+                renewing = true;
+                try { if (!await renew()) controller.abort(); }
+                catch { controller.abort(); }
+                finally { renewing = false; }
+            }, Math.max(1, Math.floor(ttl / 3))));
+        };
+        try {
+            if (policy.lock) {
+                const config = typeof policy.lock === 'object' ? policy.lock : {};
+                const {ttlMs = ttl} = config;
+                const key = config.key ? config.key(first) : String(first.id);
+                if (!this.options.lockProvider) throw new Error('Lock provider required');
+                lock = await this.options.lockProvider.acquire(key, ttlMs);
+                if (!lock) return false;
+                heartbeat(ttlMs, lock.renew.bind(lock), this.stop.signal);
+            }
+            if (policy.asyncConfig) {
+                const count = this.asyncCounts.get(asyncKey) ?? 0;
+                const {maxConcurrentAsync} = policy.asyncConfig;
+                if (maxConcurrentAsync !== undefined && count >= maxConcurrentAsync) return false;
+                const manager = this.options.asyncTaskManager;
+                const reservation = new Promise<void>(resolve => { releaseSlot = resolve; });
+                if (manager && !manager.handoffTask(first, reservation, timeout)) {
+                    releaseSlot = undefined;
+                    return false;
+                }
+                this.asyncCounts.set(asyncKey, count + 1);
+            }
+            if (first.dispatch_id) {
+                const rows = await this.databaseAdapter.getTasksByIds(tasks.map(task => task.id!));
+                const byId = new Map(rows.map(row => [String(row.id), row]));
+                const claimed: CronTask<ID>[] = [];
+                const deadline = new Date(Date.now() + timeout);
+                const until = () => new Date(Math.min(Date.now() + ttl, deadline.getTime()));
+                const renewClaims = async () => {
+                    const renewed = await Promise.all(claimed.map(async row => {
+                        const lease_until = until();
+                        if (!await this.databaseAdapter.transition(row, {lease_until}, 'live')) return false;
+                        row.lease_until = lease_until;
+                        return true;
+                    }));
+                    return renewed.every(Boolean);
+                };
+                timers.push(setTimeout(() => controller.abort(), timeout));
+                for (const task of tasks) {
+                    if (combined.aborted || Date.now() >= deadline.getTime()) return false;
+                    const row = byId.get(String(task.id));
+                    if (!row) throw new Error('Missing dispatch record');
+                    if (row.type !== task.type || row.queue_id !== task.queue_id) throw new Error('Dispatch identity mismatch');
+                    if (row.status !== 'dispatched' || row.dispatch_id !== task.dispatch_id) continue;
+                    this.requireFlowSupport(row);
+                    const retry = retryPolicy(row, policy);
+                    if (row.expires_at && row.expires_at <= new Date()) {
+                        await this.databaseAdapter.transition(row, {status: 'expired'});
+                        continue;
+                    }
+                    const patch = {...retry, revision: crypto.randomUUID(), status: 'processing' as const,
+                        worker_id: this.workerId, attempt_id: crypto.randomUUID(), attempt_count: (row.attempt_count ?? 0) + 1,
+                        processing_started_at: new Date(), lease_until: until(), deadline};
+                    if (!await this.databaseAdapter.transition(row, patch)) continue;
+                    const owned = {...row, ...patch};
+                    claimed.push(owned);
+                    if (claimed.length === 1) heartbeat(ttl, renewClaims, combined);
+                    this.event('claimed', owned);
+                }
+                if (!claimed.length) return true;
+                if (claimed.some(row => !row.lease_until || row.lease_until.getTime() <= Date.now())) return false;
+                tasks = claimed;
+            } else {
+                timers.push(setTimeout(() => controller.abort(), timeout));
+            }
+            if (combined.aborted) return false;
+            const run = tasks[0].metadata?.flow_meta?.is_timeout
+                ? Promise.resolve({successTasks: tasks, failedTasks: [] as CronTask<ID>[], newTasks: [], flowProjections: []})
+                : this.taskRunner.run(id, tasks, undefined, combined);
+            const result = await Promise.race([run, new Promise<null>(resolve =>
+                combined.addEventListener('abort', () => resolve(null), {once: true}))]);
+            if (!result || combined.aborted) {
+                this.event('lease_lost', tasks[0]);
+                if (lock || releaseSlot) {
+                    await this.drainCancelled(run);
+                    if (this.stop.signal.aborted) lock = null;
+                }
+                return false;
+            }
+            if (result.flowProjections.length && this.entityProjectionProvider) {
+                await syncProjections(result.flowProjections, this.entityProjectionProvider, this.logger);
+            }
+            const resolved = new Set([...result.successTasks, ...result.failedTasks].map(executionKey));
+            for (const task of tasks) if (!resolved.has(executionKey(task))) {
+                task.execution_stats = {...task.execution_stats, last_error: 'Missing executor or outcome'};
+                result.failedTasks.push(task);
+            }
+            await this.postProcessTasks(result);
+            this.updateWorkerStats(result.successTasks.length, result.failedTasks.length, Date.now() - startedAt);
+            this.updateConsumerStats(id, result.successTasks.length, result.failedTasks.length);
+            const stats = this.queueStats.get(first.queue_id) ?? {success: 0, failed: 0, async: 0, ignored: 0};
+            stats.success += result.successTasks.length;
+            stats.failed += result.failedTasks.length;
+            this.queueStats.set(first.queue_id, stats);
+            return true;
+        } finally {
+            if (releaseSlot) {
+                releaseSlot();
+                this.asyncCounts.set(asyncKey, this.asyncCounts.get(asyncKey)! - 1);
+            }
+            for (const timer of timers) clearInterval(timer);
+            await lock?.release();
+        }
+    }
+
+    private async consume(queue: QueueName, id: string, tasks: CronTask<ID>[], signal: AbortSignal): Promise<BatchOutcome> {
+        const start = Date.now();
+        const acknowledged: string[] = [];
+        const retry: string[] = [];
+        this.registerConsumerIfNew(id, queue);
+        if (this.workerProvider?.onBatchStarted) this.emitLifecycleEvent(this.workerProvider.onBatchStarted, {
+            ...this.buildWorkerInfo(), batch_size: tasks.length, task_types: [...new Set(tasks.map(t => t.type))]
         });
+        const groups = new Map<string, CronTask<ID>[]>();
+        for (const task of tasks) {
+            if (!task.delivery_id) throw new Error('Missing MQ delivery identity');
+            if (!task.dispatch_id) {
+                delete task.origin_id;
+                delete task.attempt_id;
+                delete task.attempt_count;
+            }
+            task.queue_id = queue;
+            task.id ??= this.databaseAdapter.generateId();
+            if (!task.dispatch_id && task.expires_at && task.expires_at <= new Date()) {
+                acknowledged.push(task.delivery_id);
+                continue;
+            }
+            const key = task.type + (task.dispatch_id ? ':stored' : ':direct');
+            const group = groups.get(key) ?? [];
+            group.push(task);
+            groups.set(key, group);
+        }
+        const work: CronTask<ID>[][] = [];
+        const {batchSize, concurrency} = this.limits(queue);
+        for (const group of groups.values()) {
+            const policy = this.policy(group[0]);
+            let batch: CronTask<ID>[] = [];
+            for (const task of group) {
+                if (policy.lock || policy.asyncConfig || (!policy.multiple && task.dispatch_id) || (!task.dispatch_id && (policy.durable || task.durable || task.metadata?.flow_meta))) work.push([task]);
+                else {
+                    batch.push(task);
+                    if (batch.length === batchSize) { work.push(batch); batch = []; }
+                }
+            }
+            if (batch.length) work.push(batch);
+        }
+        let cursor = 0;
+        const drain = async () => {
+            while (cursor < work.length) {
+                const batch = work[cursor++];
+                let ok = false;
+                try {
+                    ok = await this.withCapacity(queue, signal, () => this.execute(id, batch, signal));
+                } catch (error) { this.logger.error('Unresolved delivery', error); }
+                for (const task of batch) (ok ? acknowledged : retry).push(task.delivery_id!);
+            }
+        };
+        await Promise.all(Array.from({length: Math.min(concurrency, work.length)}, drain));
+        await this.reportQueueStats(queue);
+        if (this.workerProvider?.onBatchCompleted) this.emitLifecycleEvent(this.workerProvider.onBatchCompleted, {
+            ...this.buildWorkerInfo(), batch_size: tasks.length, succeeded: acknowledged.length,
+            failed: retry.length, duration_ms: Date.now() - start
+        });
+        return {acknowledged, retry};
+    }
+
+    async startConsumingTasks(name: QueueName, abortSignal?: AbortSignal) {
+        const queue = getEnvironmentQueueName(name);
+        for (const type of this.taskQueuesManager.getTaskTypesForQueue(queue)) {
+            const executor = this.taskQueuesManager.getExecutor(queue, type)!;
+            const {durable} = {...this.options.defaults, ...executor};
+            const {executionTimeoutMs = DEFAULT_EXECUTION_TIMEOUT_MS} = typeof durable === 'object' ? durable : {};
+            const {processorTimeoutMs} = this.messageQueue;
+            if (processorTimeoutMs !== undefined && processorTimeoutMs <= executionTimeoutMs) {
+                throw new Error('MQ batch timeout must exceed the task execution timeout');
+            }
+            if ((executor.lock ?? this.options.defaults?.lock) && !this.options.lockProvider) throw new Error('Lock provider required');
+        }
+        const signal = abortSignal ? AbortSignal.any([this.stop.signal, abortSignal]) : this.stop.signal;
+        if (signal.aborted || this.consumers.has(queue)) return;
+        this.consumers.add(queue);
+        signal.addEventListener('abort', () => this.consumers.delete(queue), {once: true});
+        await this.messageQueue.consumeMessagesStream(queue, async (id, tasks, deliverySignal) => {
+            const work = this.consume(queue, id, tasks, deliverySignal ? AbortSignal.any([signal, deliverySignal]) : signal);
+            this.inFlight.add(work);
+            try { return await work; } finally { this.inFlight.delete(work); }
+        }, signal, this.limits(queue).batchSize);
+        this.startPolling();
+    }
+
+    async runSchedulerOnce() {
+        await Promise.all([...this.consumers].filter(queue => !this.paused.has(queue)).map(queue =>
+            this.scheduler.runOnce(queue, Math.min(100, this.limits(queue).batchSize), this.stop.signal)));
+    }
+
+    private startPolling() {
+        if (this.matureTaskTimer || this.stop.signal.aborted) return;
+        this.matureTaskTimer = setInterval(() => {
+            this.runSchedulerOnce().catch(error => this.logger.error('Scheduler failed', error));
+        }, this.pollIntervalMs);
+        this.matureTaskTimer.unref();
+    }
+
+    async start(abortSignal?: AbortSignal) {
+        if (this.closing) throw new Error('Closed worker');
+        if (this.workerStarted || abortSignal?.aborted) return;
+        const queues = this.options.queues ? Object.keys(this.options.queues) as QueueName[] :
+            process.env.ENABLED_QUEUES ? getEnabledQueues() : this.taskQueuesManager.getQueues();
+        if (!queues.length) throw new Error('No queues enabled');
+
+        await this.databaseAdapter.initialize();
+        this.enabledQueues = queues;
+        this.workerStarted = true;
+        this.emitWorkerStarted();
+        this.startHeartbeat();
+        abortSignal?.addEventListener('abort', () => void this.shutdown(), {once: true});
+        try {
+            await Promise.all(queues.map(queue => this.startConsumingTasks(queue)));
+            await this.runSchedulerOnce();
+        } catch (error) {
+            await this.shutdown();
+            throw error;
+        }
+    }
+
+    pause(queue: QueueName) { this.paused.add(getEnvironmentQueueName(queue)); }
+    resume(queue: QueueName) { this.paused.delete(getEnvironmentQueueName(queue)); }
+    getQueueStats() { return new Map([...this.queueStats].map(([q, stats]) => [q, {...stats}])); }
+    getWorkerStats() { return {...this.workerStats}; }
+    async getQueueLag(queue: QueueName) {
+        const physical = getEnvironmentQueueName(queue);
+        const [oldest] = await this.databaseAdapter.scan(physical, 'scheduled', 1);
+        return {active: this.active.get(physical)?.size ?? 0, paused: this.paused.has(physical),
+            oldestDueMs: oldest ? Math.max(0, Date.now() - oldest.execute_at.getTime()) : 0};
+    }
+    getQuarantinedTasks(queue: QueueName, limit = 100) {
+        return this.databaseAdapter.scan(getEnvironmentQueueName(queue), 'quarantined', limit);
+    }
+    getStalledTasks(queue: QueueName, limit = 100) {
+        return this.databaseAdapter.scan(getEnvironmentQueueName(queue), 'processing', limit, new Date());
+    }
+
+    async retryQuarantinedTask(id: ID) {
+        const [row] = await this.databaseAdapter.getTasksByIds([id]);
+        if (row?.status !== 'quarantined') return false;
+        const replayed = await this.databaseAdapter.transition(row, {
+            revision: crypto.randomUUID(), status: 'scheduled', dispatch_id: crypto.randomUUID(),
+            attempt_count: 0, execute_at: new Date(), execution_stats: {retry_count: 0, replayed_at: new Date(),
+                previous_error: row.execution_stats?.last_error}, quarantined_at: null
+        });
+        if (replayed) this.event('replayed', row);
+        return replayed;
+    }
+
+    async discardQuarantinedTask(id: ID) {
+        const [row] = await this.databaseAdapter.getTasksByIds([id]);
+        return row?.status === 'quarantined' && this.databaseAdapter.transition(row, {status: 'discarded'});
+    }
+
+    shutdown() {
+        return this.closing ??= this.closeWorker();
+    }
+
+    private async closeWorker() {
+        if (this.matureTaskTimer) clearInterval(this.matureTaskTimer);
+        this.stopHeartbeat();
+        for (const queue of this.consumers) this.paused.add(queue);
+        const timeout = setTimeout(() => this.stop.abort(), this.shutdownTimeoutMs);
+        try {
+            await this.scheduler.drain();
+            await Promise.all([this.messageQueue.shutdown(), Promise.allSettled([...this.inFlight])]);
+        } finally {
+            clearTimeout(timeout);
+            this.stop.abort();
+        }
+        await this.options.asyncTaskManager?.shutdown();
+        await this.sendFinalStats();
+        this.emitAllConsumersStopped('shutdown');
+        this.emitWorkerStopped('shutdown');
+        await this.databaseAdapter.close();
     }
 
     private buildWorkerInfo(): WorkerInfo {
@@ -849,90 +936,8 @@ export class TaskHandler<ID> {
         }
     }
 
-    processMatureTasks(abortSignal?: AbortSignal) {
-        const LOCK_ID = 'mature_task_lock_:task_processor';
-
-        if (this.matureTaskTimer) clearInterval(this.matureTaskTimer);
-
-        if (abortSignal?.aborted) {
-            this.logger.info('AbortSignal already aborted, not starting mature task processing');
-            return;
-        }
-
-        this.matureTaskTimer = setInterval(async () => {
-            if (abortSignal?.aborted) {
-                this.logger.info('AbortSignal detected, stopping mature task processing');
-                if (this.matureTaskTimer) clearInterval(this.matureTaskTimer);
-                return;
-            }
-            const lockManager = new LockManager(this.cacheAdapter, {prefix: 'mature_task_lock_:'});
-
-            if (await lockManager.isLocked('task_processor')) {
-                this.logger.info('Mature task runner locked');
-                return;
-            }
-
-            try {
-                const acquired = await lockManager.acquire('task_processor', 20);
-                if (!acquired) {
-                    this.logger.info('Could not acquire lock for mature task processing');
-                    return;
-                }
-
-                const matureTasks = await this.taskStore.getMatureTasks(Date.now());
-                this.logger.debug(`Found ${matureTasks.length} mature tasks to process`);
-
-                // Duplicate pick detection — batch check via mget, batch write via pipeline
-                if (matureTasks.length > 0) {
-                    try {
-                        const tasksWithIds = matureTasks.filter(t => t.id);
-                        const dedupKeys = tasksWithIds.map(t => `mature_dedup:${t.id}`);
-
-                        if (dedupKeys.length > 0) {
-                            const previousPickers = await this.cacheAdapter.mget(...dedupKeys);
-                            for (let i = 0; i < dedupKeys.length; i++) {
-                                if (previousPickers[i]) {
-                                    const task = tasksWithIds[i];
-                                    this.logger.warn(`DUPLICATE_MATURE_PICK: task ${task.id} (${task.type}) already picked by ${previousPickers[i]}`);
-                                }
-                            }
-
-                            const pipeline = this.cacheAdapter.pipeline();
-                            for (const key of dedupKeys) {
-                                pipeline.set(key, INSTANCE_ID, 120);
-                            }
-                            await pipeline.exec();
-                        }
-                    } catch (err) {
-                        this.logger.warn(`Duplicate pick detection failed (best-effort): ${err}`);
-                    }
-                }
-
-                await this.addTasks(matureTasks);
-            } catch (error) {
-                this.logger.error(`Error processing tasks: ${error}`);
-            } finally {
-                await lockManager.release('task_processor');
-            }
-
-        }, 5000);
-
-        // Clean up interval when aborted
-        abortSignal?.addEventListener('abort', () => {
-            this.logger.info('AbortSignal received, cleaning up mature task timer and sending final stats');
-            if (this.matureTaskTimer) {
-                clearInterval(this.matureTaskTimer);
-                this.matureTaskTimer = null;
-            }
-            this.sendFinalStats()
-                .catch(err => {
-                    this.logger.error(`Failed to send final stats during shutdown: ${err}`);
-                });
-        });
-    }
-
     private buildTaskContext(task: CronTask<ID>): TaskContext {
-        const maxRetries = this.getRetryCount(task);
+        const maxRetries = retryPolicy(task, this.policy(task)).retries;
         const retryCount = (task.execution_stats && typeof task.execution_stats.retry_count === 'number')
             ? task.execution_stats.retry_count
             : 0;
@@ -958,76 +963,6 @@ export class TaskHandler<ID> {
             return Promise.resolve();
         }
         return this.messageQueue.consumeMessagesBatch(queueId, processor, limit);
-    }
-
-    private async trackDiscardedTasks(count: number) {
-        try {
-            const now = moment.utc();
-            const hourKey = `${DISCARDED_TASKS_KEY}:${now.format('YYYY-MM-DD-HH')}`;
-
-            if (!this.cacheAdapter) throw new Error('Cache adapter not initialized');
-            const currentHourCountStr = await this.cacheAdapter.get(hourKey) || '0';
-            const currentHourCount = parseInt(currentHourCountStr, 10);
-            const newCount = currentHourCount + count;
-
-            await this.cacheAdapter.set(hourKey, newCount.toString(), 25 * 3600);
-
-            let total = 0;
-            try {
-                if (Math.random() < 0.1) {
-                    for (let i = 0; i < 24; i++) {
-                        const hourOffset = moment.utc().subtract(i, 'hours');
-                        const pastHourKey = `${DISCARDED_TASKS_KEY}:${hourOffset.format('YYYY-MM-DD-HH')}`;
-                        const pastHourCountStr = await this.cacheAdapter.get(pastHourKey) || '0';
-                        total += parseInt(pastHourCountStr, 10);
-                    }
-                    this.logger.info(`Added ${count} discarded tasks to metrics. Last 24h total: ${total}`);
-                } else {
-                    this.logger.info(`Added ${count} discarded tasks to current hour metrics.`);
-                }
-
-                // Notify provider if available
-                if (this.notificationProvider?.onTasksDiscarded) {
-                    const discardedInfo: DiscardedTaskInfo = {count, last24HourTotal: total > 0 ? total : undefined};
-                    try {
-                        await this.notificationProvider.onTasksDiscarded(discardedInfo);
-                    } catch (err) {
-                        this.logger.error(`Notification provider error for discarded tasks: ${err}`);
-                    }
-                }
-            } catch (error) {
-                this.logger.info(`Added ${count} discarded tasks to current hour metrics.`);
-
-                // Still notify provider about the count even if metrics failed
-                if (this.notificationProvider?.onTasksDiscarded) {
-                    const discardedInfo: DiscardedTaskInfo = {count};
-                    try {
-                        await this.notificationProvider.onTasksDiscarded(discardedInfo);
-                    } catch (err) {
-                        this.logger.error(`Notification provider error for discarded tasks: ${err}`);
-                    }
-                }
-            }
-        } catch (error) {
-            this.logger.error(`Failed to track discarded tasks: ${error}`);
-
-            // Try to notify provider about the error
-            if (this.notificationProvider?.onTaskError) {
-                const errorInfo: TaskErrorInfo = {
-                    error: `Failed to track discarded tasks: ${error}`,
-                    context: 'trackDiscardedTasks'
-                };
-                this.notificationProvider.onTaskError(errorInfo).catch(() => {
-                    // Ignore notification errors to prevent infinite loops
-                });
-            }
-        }
-    }
-
-    private getRetryCount(task: CronTask<ID>): number {
-        if (typeof task.retries === 'number') return task.retries;
-        const executor = this.taskQueuesManager.getExecutor(task.queue_id, task.type);
-        return executor?.default_retries ?? 0;
     }
 
     private async reportQueueStats(queueName: QueueName, forceSend: boolean = false): Promise<void> {

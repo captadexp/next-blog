@@ -1,0 +1,88 @@
+generator client {
+  provider = "prisma-client-js"
+  output = "./generated"
+}
+datasource db {
+  provider = "sqlite"
+}
+
+model Task {
+  id String @id
+  delivery_id String?
+  type String
+  queue_id String
+  payload Json
+  status String
+  execute_at DateTime
+  created_at DateTime
+  updated_at DateTime
+  expires_at DateTime?
+  processing_started_at DateTime?
+  retries Int?
+  retry_after Int?
+  durable Boolean?
+  dispatch_id String?
+  execution_stats Json?
+  execution_result Json?
+  metadata Json?
+  partition_key String?
+  entity Json?
+  task_group String?
+  task_hash String?
+  origin_id String?
+  revision String?
+  worker_id String?
+  attempt_id String?
+  attempt_count Int?
+  lease_until DateTime?
+  deadline DateTime?
+  quarantined_at DateTime?
+  join_id String?
+  pending_children Json?
+  delivery_attempt Int @default(0)
+  delivery_token String?
+  delivery_until DateTime?
+  @@index([queue_id, status, execute_at, id])
+  @@index([queue_id, status, lease_until, id])
+}
+
+model Delivery {
+  delivery_id String @id
+  id String?
+  type String
+  queue_id String
+  payload Json
+  status String
+  execute_at DateTime
+  created_at DateTime
+  updated_at DateTime
+  expires_at DateTime?
+  processing_started_at DateTime?
+  retries Int?
+  retry_after Int?
+  durable Boolean?
+  dispatch_id String?
+  execution_stats Json?
+  execution_result Json?
+  metadata Json?
+  partition_key String?
+  entity Json?
+  task_group String?
+  task_hash String?
+  origin_id String?
+  revision String?
+  worker_id String?
+  attempt_id String?
+  attempt_count Int?
+  lease_until DateTime?
+  deadline DateTime?
+  quarantined_at DateTime?
+  join_id String?
+  pending_children Json?
+  delivery_attempt Int @default(0)
+  delivery_token String?
+  delivery_until DateTime?
+  @@index([queue_id, status, execute_at])
+  @@index([queue_id, status, delivery_until])
+  @@index([delivery_token])
+}

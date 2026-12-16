@@ -24,6 +24,7 @@ export interface BarrierDecrementResult {
  * a step_index can only decrement the counter once.
  */
 export interface IFlowBarrierProvider {
+    confirmJoin(flowId: string, owner: string): Promise<void>;
     /**
      * Initialize a barrier for a new flow.
      * @param flowId Unique flow identifier
@@ -40,7 +41,7 @@ export interface IFlowBarrierProvider {
      * @param results Step results to record
      * @returns remaining count (0 = complete, -1 = aborted/already complete)
      */
-    batchDecrementAndCheck(flowId: string, results: FlowStepResult[]): Promise<BarrierDecrementResult>;
+    batchDecrementAndCheck(flowId: string, results: FlowStepResult[], owner?: string, abort?: boolean): Promise<BarrierDecrementResult>;
 
     /**
      * Get all recorded step results for a flow.
@@ -51,7 +52,7 @@ export interface IFlowBarrierProvider {
      * Mark a flow as aborted. Returns true if this is the first abort call.
      * Subsequent calls return false (idempotent).
      */
-    markAborted(flowId: string): Promise<boolean>;
+    markAborted(flowId: string, owner?: string): Promise<boolean>;
 
     /**
      * Check if a flow's barrier has been fully met (remaining = 0).

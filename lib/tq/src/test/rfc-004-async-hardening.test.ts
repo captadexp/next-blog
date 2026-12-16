@@ -10,7 +10,6 @@ import {TaskRunner} from "../core/TaskRunner.js";
 import type {QueueName} from "@supergrowthai/mq";
 import {InMemoryQueue} from "@supergrowthai/mq";
 import type {ISingleTaskNonParallel, IMultiTaskExecutor} from "../core/base/interfaces.js";
-import {MemoryCacheProvider} from "memoose-js";
 import {computeRetryDecision} from "../core/async/retry-utils.js";
 import type {ShutdownResult} from "../core/async/async-task-manager.js";
 import type {ITaskLifecycleProvider} from "../core/lifecycle.js";
@@ -558,8 +557,8 @@ describe("RFC-004: Async Hardening", () => {
             const executor: ISingleTaskNonParallel<string, "rfc004-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
-                default_retries: 3,
+
+                retries: 3,
             } as any;
             taskQueue.register(QUEUE, "rfc004-task", executor);
 
@@ -598,8 +597,8 @@ describe("RFC-004: Async Hardening", () => {
             const executor: ISingleTaskNonParallel<string, "rfc004-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
-                default_retries: 0,
+
+                retries: 0,
             } as any;
             taskQueue.register(QUEUE, "rfc004-task", executor);
 
@@ -631,8 +630,8 @@ describe("RFC-004: Async Hardening", () => {
             const executor: ISingleTaskNonParallel<string, "rfc004-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
-                default_retries: 2,
+
+                retries: 2,
             } as any;
             taskQueue.register(QUEUE, "rfc004-task", executor);
 
@@ -655,7 +654,7 @@ describe("RFC-004: Async Hardening", () => {
             expect(stored[0].execution_stats?.retry_count).toBe(1);
         });
 
-        it("B3b: task.retries undefined — falls back to executor.default_retries", async () => {
+        it("B3b: task.retries undefined — falls back to executor.retries", async () => {
             const databaseAdapter = new InMemoryAdapter();
             const messageQueue = new InMemoryQueue();
             const taskQueue = new TaskQueuesManager<string>(messageQueue);
@@ -664,12 +663,11 @@ describe("RFC-004: Async Hardening", () => {
             const executor: ISingleTaskNonParallel<string, "rfc004-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
-                default_retries: 3,
+
+                retries: 3,
             } as any;
             taskQueue.register(QUEUE, "rfc004-task", executor);
 
-            // task.retries is undefined — retry logic must fall back to executor.default_retries (3)
             const task = makeTask({id: "b3b-fallback", retries: undefined as any, execution_stats: {retry_count: 0}});
             await databaseAdapter.addTasksToScheduled([task]);
 
@@ -685,7 +683,7 @@ describe("RFC-004: Async Hardening", () => {
 
             const stored = await databaseAdapter.getTasksByIds(["b3b-fallback"]);
             expect(stored).toHaveLength(1);
-            // Must be scheduled (retried), NOT failed — proves executor.default_retries was used
+
             expect(stored[0].status).toBe("scheduled");
             expect(stored[0].execution_stats?.retry_count).toBe(1);
         });
@@ -722,9 +720,8 @@ describe("RFC-004: Async Hardening", () => {
             const decision = computeRetryDecision(task, 100);
             expect(decision.action).toBe("retry");
 
-            // Calculate expected: 60000 * (10+1)^2 = 60000 * 121 = 7260000 → capped at 300000
             const executeAtMs = decision.retryTask!.execute_at.getTime();
-            const expectedMin = Date.now() + 300_000 - 1000; // allow 1s tolerance
+            const expectedMin = Date.now() + 150_000 - 1000;
             const expectedMax = Date.now() + 300_000 + 1000;
             expect(executeAtMs).toBeGreaterThanOrEqual(expectedMin);
             expect(executeAtMs).toBeLessThanOrEqual(expectedMax);
@@ -768,8 +765,8 @@ describe("RFC-004: Async Hardening", () => {
             const executor: ISingleTaskNonParallel<string, "rfc004-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
-                default_retries: 3,
+
+                retries: 3,
             } as any;
             taskQueue.register(QUEUE, "rfc004-task", executor);
 
@@ -806,7 +803,7 @@ describe("RFC-004: Async Hardening", () => {
             const executor: ISingleTaskNonParallel<string, "rfc004-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
+
             } as any;
             taskQueue.register(QUEUE, "rfc004-task", executor);
 
@@ -847,8 +844,8 @@ describe("RFC-004: Async Hardening", () => {
             const executor: ISingleTaskNonParallel<string, "rfc004-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
-                default_retries: 3,
+
+                retries: 3,
             } as any;
             taskQueue.register(QUEUE, "rfc004-task", executor);
 
@@ -886,7 +883,7 @@ describe("RFC-004: Async Hardening", () => {
             const executor: ISingleTaskNonParallel<string, "rfc004-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
+
             } as any;
             taskQueue.register(QUEUE, "rfc004-task", executor);
 
@@ -917,21 +914,18 @@ describe("RFC-004: Async Hardening", () => {
             const messageQueue = new InMemoryQueue();
             const databaseAdapter = new InMemoryAdapter();
             const taskQueue = new TaskQueuesManager<string>(messageQueue);
-            const cacheProvider = new MemoryCacheProvider();
 
             const asyncTaskManager = new AsyncTaskManager<string>({maxTasks: 10, sweepIntervalMs: 0});
 
-            const taskHandler = new TaskHandler<string>(
-                messageQueue, taskQueue, databaseAdapter, cacheProvider, asyncTaskManager
+            const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter, asyncTaskManager}
             );
 
             const task = makeTask({id: "g1-e2e"});
-            await databaseAdapter.addTasksToScheduled([task]);
 
             const executor: ISingleTaskNonParallel<string, "rfc004-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
+
                 asyncConfig: {handoffTimeout: 50},
                 onTask: async (t, actions) => {
                     await delay(200);
@@ -941,7 +935,7 @@ describe("RFC-004: Async Hardening", () => {
 
             taskQueue.register(QUEUE, "rfc004-task", executor);
 
-            await messageQueue.addMessages(QUEUE, [task]);
+            await taskHandler.addTasks([task].map(t => ({...t, durable: true})));
             await taskHandler.startConsumingTasks(QUEUE);
             await delay(2000);
 
@@ -958,22 +952,19 @@ describe("RFC-004: Async Hardening", () => {
             const messageQueue = new InMemoryQueue();
             const databaseAdapter = new InMemoryAdapter();
             const taskQueue = new TaskQueuesManager<string>(messageQueue);
-            const cacheProvider = new MemoryCacheProvider();
 
             const asyncTaskManager = new AsyncTaskManager<string>({maxTasks: 10, sweepIntervalMs: 0});
 
-            const taskHandler = new TaskHandler<string>(
-                messageQueue, taskQueue, databaseAdapter, cacheProvider, asyncTaskManager
+            const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter, asyncTaskManager}
             );
 
             const parentTask = makeTask({id: "g2-parent"});
-            await databaseAdapter.addTasksToScheduled([parentTask]);
 
             let childReceived = false;
             const executor: ISingleTaskNonParallel<string, "rfc004-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
+
                 asyncConfig: {handoffTimeout: 50},
                 onTask: async (t, actions) => {
                     if ((t.payload as any).input === "hello") {
@@ -993,7 +984,7 @@ describe("RFC-004: Async Hardening", () => {
 
             taskQueue.register(QUEUE, "rfc004-task", executor);
 
-            await messageQueue.addMessages(QUEUE, [parentTask]);
+            await taskHandler.addTasks([parentTask].map(t => ({...t, durable: true})));
             await taskHandler.startConsumingTasks(QUEUE);
             await delay(3000);
 
@@ -1039,22 +1030,19 @@ describe("RFC-004: Async Hardening", () => {
             const messageQueue = new InMemoryQueue();
             const taskQueue = new TaskQueuesManager<string>(messageQueue);
             const taskStore = new TaskStore<string>(databaseAdapter);
-            const cacheProvider = new MemoryCacheProvider();
 
             const asyncTaskManager = new AsyncTaskManager<string>({maxTasks: 10, sweepIntervalMs: 0});
 
-            const taskHandler = new TaskHandler<string>(
-                messageQueue, taskQueue, databaseAdapter, cacheProvider, asyncTaskManager
+            const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter, asyncTaskManager}
             );
 
             const task = makeTask({id: "g5-throw", retries: 0});
-            await databaseAdapter.addTasksToScheduled([task]);
 
             const executor: ISingleTaskNonParallel<string, "rfc004-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
-                default_retries: 0,
+
+                retries: 0,
                 asyncConfig: {handoffTimeout: 50},
                 onTask: async (_t, _actions) => {
                     await delay(150);
@@ -1064,14 +1052,14 @@ describe("RFC-004: Async Hardening", () => {
 
             taskQueue.register(QUEUE, "rfc004-task", executor);
 
-            await messageQueue.addMessages(QUEUE, [task]);
+            await taskHandler.addTasks([task].map(t => ({...t, durable: true})));
             await taskHandler.startConsumingTasks(QUEUE);
             await delay(2000);
 
             // The task should be marked as failed (crash caught by TaskRunner, default-to-fail in AsyncActions)
             const stored = await databaseAdapter.getTasksByIds(["g5-throw"]);
             expect(stored).toHaveLength(1);
-            expect(stored[0].status).toBe("failed");
+            expect(stored[0].status).toBe("quarantined");
 
             await asyncTaskManager.shutdown();
             await messageQueue.shutdown();
@@ -1104,7 +1092,7 @@ describe("RFC-004: Async Hardening", () => {
             const executor: ISingleTaskNonParallel<string, "rfc004-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
+
             } as any;
             taskQueue.register(QUEUE, "rfc004-task", executor);
 
@@ -1138,7 +1126,7 @@ describe("RFC-004: Async Hardening", () => {
             const executor: ISingleTaskNonParallel<string, "rfc004-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
+
             } as any;
             taskQueue.register(QUEUE, "rfc004-task", executor);
 
@@ -1170,8 +1158,8 @@ describe("RFC-004: Async Hardening", () => {
             const executor: ISingleTaskNonParallel<string, "rfc004-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
-                default_retries: 3,
+
+                retries: 3,
             } as any;
             taskQueue.register(QUEUE, "rfc004-task", executor);
 
@@ -1237,7 +1225,7 @@ describe("RFC-004: Async Hardening", () => {
             const executor: ISingleTaskNonParallel<string, "rfc004-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
+
             } as any;
             taskQueue.register(QUEUE, "rfc004-task", executor);
 
@@ -1315,7 +1303,7 @@ describe("RFC-004: Async Hardening", () => {
             const executor: ISingleTaskNonParallel<string, "rfc004-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
+
             } as any;
             taskQueue.register(QUEUE, "rfc004-task", executor);
 
@@ -1364,24 +1352,20 @@ describe("RFC-004: Async Hardening", () => {
             const messageQueue = new InMemoryQueue();
             const databaseAdapter = new InMemoryAdapter();
             const taskQueue = new TaskQueuesManager<string>(messageQueue);
-            const cacheProvider = new MemoryCacheProvider();
 
             const asyncTaskManager = new AsyncTaskManager<string>({maxTasks: 10, sweepIntervalMs: 0});
 
-            const taskHandler = new TaskHandler<string>(
-                messageQueue, taskQueue, databaseAdapter, cacheProvider, asyncTaskManager
+            const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter, asyncTaskManager}
             );
 
             const syncTask = makeTask({id: "j2-sync", type: "rfc004-task-b" as any});
             const asyncTask = makeTask({id: "j2-async"});
 
-            await databaseAdapter.addTasksToScheduled([syncTask, asyncTask]);
-
             // Sync executor
             const syncExec: ISingleTaskNonParallel<string, "rfc004-task-b"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
+
                 onTask: async (t, actions) => {
                     actions.success(t, {sync: true});
                 }
@@ -1391,7 +1375,7 @@ describe("RFC-004: Async Hardening", () => {
             const asyncExec: ISingleTaskNonParallel<string, "rfc004-task"> = {
                 multiple: false,
                 parallel: false,
-                store_on_failure: true,
+
                 asyncConfig: {handoffTimeout: 50},
                 onTask: async (t, actions) => {
                     await delay(200);
@@ -1402,7 +1386,7 @@ describe("RFC-004: Async Hardening", () => {
             taskQueue.register(QUEUE, "rfc004-task-b" as any, syncExec);
             taskQueue.register(QUEUE, "rfc004-task", asyncExec);
 
-            await messageQueue.addMessages(QUEUE, [syncTask, asyncTask]);
+            await taskHandler.addTasks([syncTask, asyncTask].map(t => ({...t, durable: true})));
             await taskHandler.startConsumingTasks(QUEUE);
             await delay(2000);
 

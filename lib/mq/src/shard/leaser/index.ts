@@ -5,10 +5,12 @@ import {Logger, LogLevel} from "@supergrowthai/utils";
 const logger = new Logger('ShardLeaser', LogLevel.INFO);
 
 export interface ShardLeaserConfig {
+    mode?: 'batch' | 'stream';
     onHeartbeatFailure?: (streamId: QueueName, instanceId: string, consecutiveFailures: number) => void;
 }
 
 export class ShardLeaser {
+    private readonly owners = new Map<string, string>();
     private readonly client: IShardLockProvider;
     private readonly lockTTLMs: number;
     private readonly instanceId: string;
@@ -31,7 +33,7 @@ export class ShardLeaser {
         this.lockTTLMs = lockTTLMs;
         this.heartbeatInterval = null;
         this.leaserConfig = config;
-        this.startHeartbeat();
+        if (config?.mode !== 'batch') this.startHeartbeat();
     }
 
     async getActiveInstances(): Promise<string[]> {
@@ -39,11 +41,16 @@ export class ShardLeaser {
     }
 
     async acquireLock(shardId: string): Promise<boolean> {
-        return this.client.acquireLock(`${this.streamId}-${shardId}`, this.instanceId, this.lockTTLMs);
+        if (this.owners.has(shardId)) return false;
+        const token = crypto.randomUUID();
+        const held = await this.client.acquireLock(`${this.streamId}-${shardId}`, token, this.lockTTLMs);
+        if (held) this.owners.set(shardId, token);
+        return held;
     }
 
     async renewLock(shardId: string): Promise<boolean> {
-        return this.client.renewLock(`${this.streamId}-${shardId}`, this.instanceId, this.lockTTLMs);
+        const token = this.owners.get(shardId);
+        return !!token && this.client.renewLock(`${this.streamId}-${shardId}`, token, this.lockTTLMs);
     }
 
     async getCheckpoint(shardId: string): Promise<string | null> {
@@ -51,11 +58,22 @@ export class ShardLeaser {
     }
 
     async setCheckpoint(shardId: string, sequenceNumber: string): Promise<void> {
-        await this.client.setCheckpoint(`${this.streamId}-${shardId}`, sequenceNumber);
+        await this.client.setCheckpoint(`${this.streamId}-${shardId}`, sequenceNumber, this.owners.get(shardId));
+    }
+
+    async isShardComplete(shardId: string): Promise<boolean> {
+        return (await this.client.getCheckpoint(`${this.streamId}-${shardId}:shard-end`)) === 'complete';
+    }
+
+    async markShardComplete(shardId: string): Promise<void> {
+        await this.client.setCheckpoint(`${this.streamId}-${shardId}:shard-end`, 'complete', this.owners.get(shardId));
     }
 
     async releaseLock(shardId: string): Promise<void> {
-        await this.client.releaseLock(`${this.streamId}-${shardId}`, this.instanceId);
+        const token = this.owners.get(shardId);
+        if (!token) return;
+        try { await this.client.releaseLock(`${this.streamId}-${shardId}`, token); }
+        finally { this.owners.delete(shardId); }
     }
 
     // Cleanup method to stop heartbeat
@@ -91,4 +109,3 @@ export class ShardLeaser {
         }
     }
 }
-

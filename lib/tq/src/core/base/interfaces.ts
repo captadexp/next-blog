@@ -8,19 +8,27 @@ import type {StartFlowInput} from "../flow/types.js";
  */
 export type TypedCronTask<ID, T extends MessageType> = CronTask<ID> & TypedMessage<T>;
 
-interface IBaseExecutor {
+export interface DurableConfig {
+    leaseTimeoutMs?: number;
+    executionTimeoutMs?: number;
+}
+
+export interface IBaseExecutor<ID> {
+    durable?: boolean | DurableConfig
+    lock?: boolean | {key?: (task: CronTask<ID>) => string; ttlMs?: number}
+    retries?: number
+    retryDelayMs?: number
     multiple: boolean,
-    default_retries?: number
-    store_on_failure: boolean
     asyncConfig?: {
         handoffTimeout: number;  // ms before handoff to async (e.g., 5000 for 5 seconds)
         maxConcurrentAsync?: number;  // max concurrent async tasks of this type
     }
     /** Optional static partition key for ordering guarantees (e.g., return payload.user_id) */
-    getPartitionKey?: (task: CronTask<any>) => string;
+    getPartitionKey?: (task: CronTask<ID>) => string;
 }
 
 export type ExecutorActions<ID = any> = {
+    readonly signal?: AbortSignal;
     addTasks(task: CronTask<ID>[]): void;
     fail(task: CronTask<ID>, error?: Error | string, meta?: Record<string, unknown>): void;
     success(task: CronTask<ID>, result?: unknown): void;
@@ -30,13 +38,13 @@ export type ExecutorActions<ID = any> = {
     readonly log: Logger;
 }
 
-export interface IMultiTaskExecutor<ID = any, T extends MessageType = MessageType> extends IBaseExecutor {
+export interface IMultiTaskExecutor<ID = any, T extends MessageType = MessageType> extends IBaseExecutor<ID> {
     multiple: true;
 
-    onTasks(tasks: T extends MessageType ? TypedCronTask<ID, T>[] : CronTask<ID>[], action: ExecutorActions<ID>): Promise<void>
+    onTasks(tasks: T extends MessageType ? TypedCronTask<ID, T>[] : CronTask<ID>[], action: ExecutorActions<ID> & {successAll(): void; failAll(error?: Error | string): void}): Promise<void>
 }
 
-export interface ISingleTaskExecutor<ID = any, T extends MessageType = MessageType> extends IBaseExecutor {
+export interface ISingleTaskExecutor<ID = any, T extends MessageType = MessageType> extends IBaseExecutor<ID> {
     parallel: boolean;
     multiple: false;
 

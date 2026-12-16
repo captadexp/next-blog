@@ -1,3 +1,4 @@
+import {acknowledgeAll} from "@supergrowthai/mq";
 import {describe, expect, it, mock, beforeEach} from "bun:test";
 import {TaskRunner} from "../core/TaskRunner.js";
 import {TaskHandler} from "../core/TaskHandler.js";
@@ -5,7 +6,6 @@ import {TaskStore} from "../core/TaskStore.js";
 import {TaskQueuesManager} from "../core/TaskQueuesManager.js";
 import {InMemoryAdapter, CronTask} from "../adapters";
 import {InMemoryQueue, QueueName} from "@supergrowthai/mq";
-import {MemoryCacheProvider} from "memoose-js";
 import type {ISingleTaskNonParallel} from "../core/base/interfaces.js";
 import {Actions} from "../core/Actions.js";
 import {InMemoryFlowBarrierProvider} from "../core/flow/InMemoryFlowBarrierProvider.js";
@@ -70,26 +70,21 @@ function createMockEntityProvider(): IEntityProjectionProvider<string> & {
 function createFlowStack(opts?: { entityProjection?: IEntityProjectionProvider<string> }) {
     const databaseAdapter = new InMemoryAdapter();
     const messageQueue = new InMemoryQueue();
-    const cacheProvider = new MemoryCacheProvider();
     const taskQueue = new TaskQueuesManager<string>(messageQueue);
     const taskStore = new TaskStore<string>(databaseAdapter);
     const barrierProvider = new InMemoryFlowBarrierProvider();
 
-    const taskHandler = new TaskHandler<string>(
-        messageQueue, taskQueue, databaseAdapter, cacheProvider,
-        undefined, undefined,
-        {
+    const taskHandler = new TaskHandler<string>({messageQueue, taskQueuesManager: taskQueue, storage: databaseAdapter,
             flowBarrierProvider: barrierProvider,
             entityProjection: opts?.entityProjection,
-        }
-    );
+        });
 
     // Register the _flow.timeout executor (no-op success) on the join queue
     const timeoutExecutor: ISingleTaskNonParallel<string, "_flow.timeout"> = {
         multiple: false,
         parallel: false,
-        store_on_failure: true,
-        default_retries: 0,
+
+        retries: 0,
         onTask: async (task, actions) => {
             actions.success(task);
         },
@@ -99,7 +94,6 @@ function createFlowStack(opts?: { entityProjection?: IEntityProjectionProvider<s
     return {
         databaseAdapter,
         messageQueue,
-        cacheProvider,
         taskQueue,
         taskStore,
         taskHandler,
@@ -602,8 +596,8 @@ describe("Phase 5: TaskHandler Integration", () => {
         const stepExecutor: ISingleTaskNonParallel<string, "step-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
-            default_retries: 0,
+
+            retries: 0,
             onTask: async (task, actions) => {
                 actions.success(task, "step-done");
             },
@@ -652,7 +646,6 @@ describe("Phase 5: TaskHandler Integration", () => {
             taskQueue,
             databaseAdapter,
             messageQueue,
-            cacheProvider,
             taskStore,
         } = createFlowStack({entityProjection: entityProvider});
 
@@ -660,7 +653,7 @@ describe("Phase 5: TaskHandler Integration", () => {
         const parentExecutor: ISingleTaskNonParallel<string, "step-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.startFlow({
                     steps: [
@@ -677,7 +670,7 @@ describe("Phase 5: TaskHandler Integration", () => {
         taskQueue.register(queueName, "step-task", parentExecutor);
 
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
             entityProjection: entityProvider,
         });
@@ -701,7 +694,6 @@ describe("Phase 6: End-to-End Pipeline", () => {
             taskQueue,
             databaseAdapter,
             messageQueue,
-            cacheProvider,
             taskStore,
             taskHandler,
             barrierProvider,
@@ -711,7 +703,7 @@ describe("Phase 6: End-to-End Pipeline", () => {
         const parentExecutor: ISingleTaskNonParallel<string, "step-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.startFlow({
                     steps: [
@@ -731,7 +723,7 @@ describe("Phase 6: End-to-End Pipeline", () => {
         const stepExecutor: ISingleTaskNonParallel<string, "step-task-b"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.success(task, `result-${(task.payload as any).data}`);
             },
@@ -743,7 +735,7 @@ describe("Phase 6: End-to-End Pipeline", () => {
         const joinExecutor: ISingleTaskNonParallel<string, "join-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 joinPayload = task.payload;
                 actions.success(task);
@@ -752,7 +744,7 @@ describe("Phase 6: End-to-End Pipeline", () => {
         taskQueue.register(queueName, "join-task", joinExecutor);
 
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
         });
 
@@ -787,11 +779,12 @@ describe("Phase 6: End-to-End Pipeline", () => {
         let joinTasks: CronTask<string>[] = [];
         await messageQueue.consumeMessagesBatch(queueName, async (_queueId, msgs) => {
             joinTasks = msgs.filter(m => m.type === "join-task") as CronTask<string>[];
+            return acknowledgeAll(msgs);
         });
         expect(joinTasks.length).toBe(1);
 
         const joinRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
         });
         await joinRunner.run("worker-join", joinTasks);
@@ -867,7 +860,6 @@ describe("Phase 6: End-to-End Pipeline", () => {
             taskQueue,
             databaseAdapter,
             messageQueue,
-            cacheProvider,
             taskStore,
             taskHandler,
             barrierProvider,
@@ -877,7 +869,7 @@ describe("Phase 6: End-to-End Pipeline", () => {
         const stepExecutor: ISingleTaskNonParallel<string, "step-task-b"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.success(task, "first-result");
             },
@@ -889,7 +881,7 @@ describe("Phase 6: End-to-End Pipeline", () => {
         const joinExecutor: ISingleTaskNonParallel<string, "join-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 nestedFlowId = actions.startFlow({
                     steps: [
@@ -905,7 +897,7 @@ describe("Phase 6: End-to-End Pipeline", () => {
         const stepTaskC: ISingleTaskNonParallel<string, "step-task-c"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.success(task, "nested-result");
             },
@@ -913,7 +905,7 @@ describe("Phase 6: End-to-End Pipeline", () => {
         taskQueue.register(queueName, "step-task-c", stepTaskC);
 
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
         });
 
@@ -929,7 +921,7 @@ describe("Phase 6: End-to-End Pipeline", () => {
             failure_policy: "continue",
         };
         const stepTask = makeTask(databaseAdapter.generateId(), "step-task-b", {
-            force_store: true,
+            durable: true,
             metadata: {flow_meta: outerFlowMeta as unknown as Record<string, unknown>},
         });
         await databaseAdapter.addTasksToScheduled([stepTask]);
@@ -951,6 +943,7 @@ describe("Phase 6: End-to-End Pipeline", () => {
         let joinTasks: CronTask<string>[] = [];
         await messageQueue.consumeMessagesBatch(queueName, async (_queueId, msgs) => {
             joinTasks = msgs.filter(m => m.type === "join-task") as CronTask<string>[];
+            return acknowledgeAll(msgs);
         });
 
         if (joinTasks.length > 0) {
@@ -970,7 +963,6 @@ describe("Phase 6: End-to-End Pipeline", () => {
             taskQueue,
             databaseAdapter,
             messageQueue,
-            cacheProvider,
             taskStore,
             taskHandler,
             barrierProvider,
@@ -980,7 +972,7 @@ describe("Phase 6: End-to-End Pipeline", () => {
         const stepExecutor: ISingleTaskNonParallel<string, "step-task-b"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.success(task, "step-result");
             },
@@ -991,7 +983,7 @@ describe("Phase 6: End-to-End Pipeline", () => {
         const joinExecutor: ISingleTaskNonParallel<string, "join-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.success(task, {summary: "all done"});
             },
@@ -1002,7 +994,7 @@ describe("Phase 6: End-to-End Pipeline", () => {
         const parentExecutor: ISingleTaskNonParallel<string, "step-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 actions.startFlow({
                     steps: [
@@ -1019,7 +1011,7 @@ describe("Phase 6: End-to-End Pipeline", () => {
         taskQueue.register(queueName, "step-task", parentExecutor);
 
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
             entityProjection: entityProvider,
         });
@@ -1098,6 +1090,7 @@ describe("Phase 7: Abort & Timeout", () => {
         const flowResults = (joinTasks[0].payload as any).flow_results;
         expect(flowResults.aborted).toBe(true);
         expect(flowResults.flow_id).toBe(flowId);
+        expect(flowResults.steps[0].error).toBe("step 0 crashed");
     });
 
     it("timeout fires before steps -> join with timed_out: true", async () => {
@@ -1199,7 +1192,6 @@ describe("Phase 7: Abort & Timeout", () => {
             taskQueue,
             databaseAdapter,
             messageQueue,
-            cacheProvider,
             taskStore,
             taskHandler,
             barrierProvider,
@@ -1209,8 +1201,8 @@ describe("Phase 7: Abort & Timeout", () => {
         const failingExecutor: ISingleTaskNonParallel<string, "step-task-b"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
-            default_retries: 0,
+
+            retries: 0,
             onTask: async (task, actions) => {
                 actions.fail(task, new Error("intentional failure"));
             },
@@ -1223,7 +1215,7 @@ describe("Phase 7: Abort & Timeout", () => {
         const joinExecutor: ISingleTaskNonParallel<string, "join-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 joinReceived = true;
                 joinFlowResults = (task.payload as any).flow_results;
@@ -1233,7 +1225,7 @@ describe("Phase 7: Abort & Timeout", () => {
         taskQueue.register(queueName, "join-task", joinExecutor);
 
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
         });
 
@@ -1250,10 +1242,9 @@ describe("Phase 7: Abort & Timeout", () => {
 
         // Create step tasks
         const stepTask0 = makeTask(databaseAdapter.generateId(), "step-task-b", {
-            force_store: true,
+            durable: true,
             metadata: {flow_meta: {...flowMetaBase, step_index: 0} as unknown as Record<string, unknown>},
         });
-        await databaseAdapter.addTasksToScheduled([stepTask0]);
 
         // Run step 0 (it will fail)
         const stepResults = await taskRunner.run("worker-1", [stepTask0]);
@@ -1271,6 +1262,7 @@ describe("Phase 7: Abort & Timeout", () => {
         let joinTasks: CronTask<string>[] = [];
         await messageQueue.consumeMessagesBatch(queueName, async (_queueId, msgs) => {
             joinTasks = msgs.filter(m => m.type === "join-task") as CronTask<string>[];
+            return acknowledgeAll(msgs);
         });
 
         expect(joinTasks.length).toBe(1);
@@ -1481,7 +1473,6 @@ describe("Phase 6b: Continue Policy Failed Step E2E", () => {
             taskQueue,
             databaseAdapter,
             messageQueue,
-            cacheProvider,
             taskStore,
             taskHandler,
             barrierProvider,
@@ -1491,8 +1482,8 @@ describe("Phase 6b: Continue Policy Failed Step E2E", () => {
         const stepExecutor: ISingleTaskNonParallel<string, "step-task-b"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
-            default_retries: 0,
+
+            retries: 0,
             onTask: async (task, actions) => {
                 const flowMeta = task.metadata?.flow_meta as unknown as FlowMeta;
                 if (flowMeta.step_index === 1) {
@@ -1509,7 +1500,7 @@ describe("Phase 6b: Continue Policy Failed Step E2E", () => {
         const joinExecutor: ISingleTaskNonParallel<string, "join-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 joinPayload = task.payload;
                 actions.success(task);
@@ -1530,17 +1521,16 @@ describe("Phase 6b: Continue Policy Failed Step E2E", () => {
         };
 
         const step0 = makeTask(databaseAdapter.generateId(), "step-task-b", {
-            force_store: true,
+            durable: true,
             metadata: {flow_meta: {...flowMetaBase, step_index: 0} as unknown as Record<string, unknown>},
         });
         const step1 = makeTask(databaseAdapter.generateId(), "step-task-b", {
-            force_store: true,
+            durable: true,
             metadata: {flow_meta: {...flowMetaBase, step_index: 1} as unknown as Record<string, unknown>},
         });
-        await databaseAdapter.addTasksToScheduled([step0, step1]);
 
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
         });
 
@@ -1560,6 +1550,7 @@ describe("Phase 6b: Continue Policy Failed Step E2E", () => {
         let joinTasks: CronTask<string>[] = [];
         await messageQueue.consumeMessagesBatch(queueName, async (_queueId, msgs) => {
             joinTasks = msgs.filter(m => m.type === "join-task") as CronTask<string>[];
+            return acknowledgeAll(msgs);
         });
         expect(joinTasks.length).toBe(1);
 
@@ -1586,7 +1577,6 @@ describe("Phase 8: Async Flow Step Integration", () => {
     it("async flow step triggers barrier decrement and join dispatch", async () => {
         const databaseAdapter = new InMemoryAdapter();
         const messageQueue = new InMemoryQueue();
-        const cacheProvider = new MemoryCacheProvider();
         const taskQueue = new TaskQueuesManager<string>(messageQueue);
         const taskStore = new TaskStore<string>(databaseAdapter);
         const barrierProvider = new InMemoryFlowBarrierProvider();
@@ -1600,8 +1590,8 @@ describe("Phase 8: Async Flow Step Integration", () => {
         const asyncExecutor: ISingleTaskNonParallel<string, "step-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
-            default_retries: 0,
+
+            retries: 0,
             asyncConfig: {handoffTimeout: 10}, // 10ms handoff timeout — forces async path
             onTask: async (task, actions) => {
                 // Wait for external resolution (simulates async work)
@@ -1620,7 +1610,7 @@ describe("Phase 8: Async Flow Step Integration", () => {
         const joinExecutor: ISingleTaskNonParallel<string, "join-task"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
+
             onTask: async (task, actions) => {
                 joinPayload = task.payload;
                 actions.success(task);
@@ -1632,8 +1622,8 @@ describe("Phase 8: Async Flow Step Integration", () => {
         const timeoutExecutor: ISingleTaskNonParallel<string, "_flow.timeout"> = {
             multiple: false,
             parallel: false,
-            store_on_failure: true,
-            default_retries: 0,
+
+            retries: 0,
             onTask: async (task, actions) => {
                 actions.success(task);
             },
@@ -1653,7 +1643,7 @@ describe("Phase 8: Async Flow Step Integration", () => {
         };
 
         const stepTask = makeTask(databaseAdapter.generateId(), "step-task", {
-            force_store: true,
+            durable: true,
             metadata: {flow_meta: flowMeta as unknown as Record<string, unknown>},
         });
         await databaseAdapter.addTasksToScheduled([stepTask]);
@@ -1668,7 +1658,7 @@ describe("Phase 8: Async Flow Step Integration", () => {
         };
 
         const taskRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
             flowMiddleware,
         });
@@ -1694,12 +1684,13 @@ describe("Phase 8: Async Flow Step Integration", () => {
         let joinTasks: CronTask<string>[] = [];
         await messageQueue.consumeMessagesBatch(queueName, async (_queueId, msgs) => {
             joinTasks = msgs.filter(m => m.type === "join-task") as CronTask<string>[];
+            return acknowledgeAll(msgs);
         });
         expect(joinTasks.length).toBe(1);
 
         // Run join task and verify payload
         const joinRunner = new TaskRunner<string>({
-            messageQueue, taskQueue, taskStore, cacheProvider,
+            messageQueue, taskQueue, taskStore,
             generateId: () => databaseAdapter.generateId(),
         });
         await joinRunner.run("worker-join", joinTasks);

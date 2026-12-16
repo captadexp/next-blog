@@ -1,3 +1,4 @@
+import {acknowledgedIds} from "../../core";
 import type {
     BaseMessage,
     IMessageQueue,
@@ -12,8 +13,6 @@ import {Logger, LogLevel} from "@supergrowthai/utils";
 const logger = new Logger('InMemoryQueue', LogLevel.INFO);
 
 // Retry configuration
-const DEFAULT_MAX_RETRIES = 3;
-const DEFAULT_RETRY_AFTER_MS = 30000; // 30 seconds
 
 /**
  * In-memory message queue implementation.
@@ -40,6 +39,7 @@ export class InMemoryQueue implements IMessageQueue<string> {
     private registeredQueues: Set<QueueName> = new Set();
     private lifecycleProvider?: IQueueLifecycleProvider;
     private lifecycleMode: 'sync' | 'async' = 'async';
+    private readonly active = new Set<Promise<unknown>>();
     private consumerId: string;
 
     constructor() {
@@ -74,7 +74,7 @@ export class InMemoryQueue implements IMessageQueue<string> {
         }
 
         const queue = this.queues.get(queueId)!;
-        queue.push(...messages);
+        for (const message of messages) queue.push({...message, delivery_id: crypto.randomUUID()});
 
         // Emit onMessagePublished for each message
         if (this.lifecycleProvider?.onMessagePublished) {
@@ -107,11 +107,11 @@ export class InMemoryQueue implements IMessageQueue<string> {
      * @param processor - Function to process the messages
      * @param signal - Optional AbortSignal to stop consumption
      */
-    async consumeMessagesStream<T = void>(
+    async consumeMessagesStream(
         queueId: QueueName,
-        processor: MessageConsumer<string, T>,
-        signal?: AbortSignal
-    ): Promise<T> {
+        processor: MessageConsumer<string>,
+        signal?: AbortSignal, batchSize?: number
+    ): Promise<void> {
         queueId = getEnvironmentQueueName(queueId);
         this.isRunning = true;
 
@@ -142,7 +142,7 @@ export class InMemoryQueue implements IMessageQueue<string> {
 
             const interval = setInterval(async () => {
                 if (this.isRunning && (!signal || !signal.aborted)) {
-                    await this.consumeMessagesBatch(queueId, processor);
+                    await this.consumeMessagesBatch(queueId, processor, batchSize).catch(error => logger.error("Delivery failed", error));
                 }
             }, 1000);
             this.processingIntervals.set(queueId, interval);
@@ -170,7 +170,7 @@ export class InMemoryQueue implements IMessageQueue<string> {
         }
 
         logger.info(`Started consuming from in-memory queue ${queueId}`);
-        return undefined as T;
+        return;
     }
 
     /**
@@ -180,11 +180,22 @@ export class InMemoryQueue implements IMessageQueue<string> {
      * @param limit Maximum number of messages to process
      * @returns void
      */
-    async consumeMessagesBatch<T = void>(
+    async consumeMessagesBatch(
         queueId: QueueName,
-        processor: MessageConsumer<string, T>,
+        processor: MessageConsumer<string>,
         limit: number = 10
-    ): Promise<T> {
+    ): Promise<void> {
+        const operation = this.deliver(queueId, processor, limit);
+        this.active.add(operation);
+        try { return await operation; }
+        finally { this.active.delete(operation); }
+    }
+
+    private async deliver(
+        queueId: QueueName,
+        processor: MessageConsumer<string>,
+        limit: number = 10
+    ): Promise<void> {
         queueId = getEnvironmentQueueName(queueId);
 
         if (!this.registeredQueues.has(queueId)) {
@@ -193,11 +204,11 @@ export class InMemoryQueue implements IMessageQueue<string> {
 
         if (!this.queues.has(queueId)) {
             this.queues.set(queueId, []);
-            return undefined as T;
+            return;
         }
 
         const queue = this.queues.get(queueId)!;
-        if (queue.length === 0) return undefined as T;
+        if (queue.length === 0) return;
 
         const now = new Date();
 
@@ -222,13 +233,11 @@ export class InMemoryQueue implements IMessageQueue<string> {
         // Take up to limit messages
         const batch = readyMessages.slice(0, limit);
 
-        if (batch.length === 0) return undefined as T;
+        if (batch.length === 0) return;
 
-        // Remove batch from original queue
-        for (const msg of batch) {
-            const idx = queue.indexOf(msg);
-            if (idx !== -1) queue.splice(idx, 1);
-        }
+        const taken = new Set(batch);
+        this.queues.set(queueId, queue.filter(m => !taken.has(m)));
+        for (const message of batch) message.delivery_id ??= crypto.randomUUID();
 
         // Emit onMessageConsumed for each message
         if (this.lifecycleProvider?.onMessageConsumed) {
@@ -248,33 +257,18 @@ export class InMemoryQueue implements IMessageQueue<string> {
             }
         }
 
+        let ack = new Set<string>();
         try {
-            // Process the batch and return result
             const result = await processor(`memory:${queueId}`, batch);
-            logger.info(`Processed ${batch.length} messages from in-memory queue ${queueId}`);
-            return result;
-        } catch (error) {
-            logger.error(`Error processing messages from in-memory queue ${queueId}:`, error);
-
-            // Implement retry logic for failed messages
+            ack = acknowledgedIds(result);
+            return;
+        } finally {
             for (const message of batch) {
-                const currentRetries = message.retries || 0;
-
-                if (currentRetries < DEFAULT_MAX_RETRIES) {
-                    const retryAfter = message.retry_after || DEFAULT_RETRY_AFTER_MS;
-                    message.retries = currentRetries + 1;
-                    message.execute_at = new Date(Date.now() + retryAfter);
-                    message.updated_at = new Date();
-                    message.status = 'scheduled';
-                    queue.push(message); // Re-add to queue for retry
-                    logger.info(`Message ${message.id} scheduled for retry ${currentRetries + 1}/${DEFAULT_MAX_RETRIES}`);
-                } else {
-                    message.status = 'failed';
-                    message.updated_at = new Date();
-                    logger.warn(`Message ${message.id} exceeded max retries, marked as failed`);
-                }
+                if (ack.has(message.delivery_id!)) continue;
+                message.delivery_attempt = (message.delivery_attempt ?? 0) + 1;
+                message.execute_at = new Date(Date.now() + 1000);
+                this.queues.get(queueId)!.push(message);
             }
-            throw error;
         }
     }
 
@@ -298,6 +292,7 @@ export class InMemoryQueue implements IMessageQueue<string> {
      */
     async shutdown(): Promise<void> {
         this.isRunning = false;
+        await Promise.allSettled([...this.active]);
 
         for (const [queueId, interval] of this.processingIntervals.entries()) {
             clearInterval(interval);
@@ -317,4 +312,3 @@ export class InMemoryQueue implements IMessageQueue<string> {
         logger.info(`Registered queue ${normalizedQueueId}`);
     }
 }
-

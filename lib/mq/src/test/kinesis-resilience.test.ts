@@ -301,30 +301,3 @@ describe("adaptive strategy integration", () => {
         expect(strategy.shouldBackoff('shard-001')).toBe(false);
     });
 });
-
-// ============ Partition key ============
-
-describe("partition key generation", () => {
-    /** Mirrors KinesisQueue.generatePartitionKey */
-    function generatePartitionKey(
-        message: {type: string; partition_key?: string},
-        defaultPartitionKey?: (msg: any) => string
-    ): string {
-        return message.partition_key
-            ?? defaultPartitionKey?.(message)
-            ?? message.type;
-    }
-
-    it("uses message.partition_key when set", () => {
-        expect(generatePartitionKey({type: 'email', partition_key: 'user-123'})).toBe('user-123');
-    });
-
-    it("falls back to defaultPartitionKey when no partition_key", () => {
-        const fn = (msg: any) => `custom-${msg.type}`;
-        expect(generatePartitionKey({type: 'email'}, fn)).toBe('custom-email');
-    });
-
-    it("falls back to message.type when nothing configured", () => {
-        expect(generatePartitionKey({type: 'email'})).toBe('email');
-    });
-});

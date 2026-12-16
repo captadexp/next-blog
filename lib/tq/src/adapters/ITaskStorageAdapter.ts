@@ -24,10 +24,10 @@ export interface ITaskStorageAdapter<ID = any> {
      */
     addTasksToScheduled(tasks: CronTask<ID>[]): Promise<CronTask<ID>[]>;
 
-    /**
-     * Get mature tasks ready for processing
-     */
-    getMatureTasks(timestamp: number): Promise<CronTask<ID>[]>;
+    scheduleTasks(tasks: CronTask<ID>[]): Promise<CronTask<ID>[]>;
+
+    scan(queue: CronTask<ID>['queue_id'], status: CronTask<ID>['status'], limit: number, before?: Date): Promise<CronTask<ID>[]>;
+    transition(task: CronTask<ID>, patch: Partial<CronTask<ID>>, guard?: 'live' | 'expired'): Promise<boolean>;
 
     /**
      * Update task status to processing
@@ -51,7 +51,6 @@ export interface ITaskStorageAdapter<ID = any> {
 
     /**
      * Upsert tasks - insert if not exists, update if exists.
-     * Used for store_on_failure tasks that may not have been persisted yet.
      */
     upsertTasks(tasks: CronTask<ID>[]): Promise<void>;
 

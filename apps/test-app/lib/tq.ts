@@ -1,28 +1,22 @@
 import {messageQueue} from "./mq";
-import {AsyncTaskManager, InMemoryAdapter, TaskHandler, TaskQueuesManager} from "@supergrowthai/tq";
-import {MemoryCacheProvider} from "memoose-js";
+import {InMemoryAdapter, TaskHandler, TaskQueuesManager} from "@supergrowthai/tq";
 
-const asyncTaskManager = new AsyncTaskManager(50);
-const databaseAdapter = new InMemoryAdapter();
-const cacheAdapter = new MemoryCacheProvider();
+export const databaseAdapter = new InMemoryAdapter();
+
 const taskQueuesManager = new TaskQueuesManager(messageQueue);
 
 taskQueuesManager.register("test-queue-tq", "example-task", {
     multiple: false,
     parallel: false,
-    store_on_failure: false,
+
     onTask: async (task, action) => {
         console.log(JSON.stringify(task));
         action.success(task);
     }
 });
 
-export const taskHandler = new TaskHandler(
+export const taskHandler = new TaskHandler({
     messageQueue,
     taskQueuesManager,
-    databaseAdapter,
-    cacheAdapter,
-    asyncTaskManager
-);
-
-taskHandler.taskProcessServer();
+    storage: databaseAdapter
+});

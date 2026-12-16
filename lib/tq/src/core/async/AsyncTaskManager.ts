@@ -116,14 +116,15 @@ export class AsyncTaskManager<ID = any> implements IAsyncTaskManager<any, ID> {
             .then(() => {
                 const duration = Date.now() - entry.startTime;
                 logger.info(`Async task ${taskId} completed after ${duration}ms`);
-                if (this.asyncTasks.has(taskId)) this.totalCompleted++;
+                if (this.asyncTasks.get(taskId) === entry) this.totalCompleted++;
             })
             .catch(error => {
                 const duration = Date.now() - entry.startTime;
                 logger.error(`Async task ${taskId} errored after ${duration}ms:`, error);
-                if (this.asyncTasks.has(taskId)) this.totalCompleted++;
+                if (this.asyncTasks.get(taskId) === entry) this.totalCompleted++;
             })
             .finally(() => {
+                if (this.asyncTasks.get(taskId) !== entry) return;
                 this.asyncTasks.delete(taskId);
                 this.handedOffTaskIds.delete(taskId);
                 logger.debug(`Task ${taskId} removed from async queue (remaining: ${this.asyncTasks.size})`);

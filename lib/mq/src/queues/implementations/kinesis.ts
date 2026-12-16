@@ -1,3 +1,4 @@
+import {decodeBatch, type MalformedSink} from './_kinesis/delivery';
 import {
     GetRecordsCommand,
     GetShardIteratorCommand,
@@ -22,21 +23,32 @@ import type {IAdaptiveStrategy} from '../../core/interfaces/adaptive-strategy.js
 import {EJSON} from "bson";
 import {Logger, LogLevel} from "@supergrowthai/utils";
 import {KinesisShardManager} from './_kinesis/KinesisShardManager.ts';
-import {KinesisMessageProcessor} from './_kinesis/KinesisMessageProcessor.ts';
 import {KinesisShardRebalancer} from './_kinesis/KinesisShardRebalancer.ts';
-import {LOCK_TTL_MS, MAX_SHARDS_PER_BATCH} from './_kinesis/constants.ts';
+import type {ConsumerConfig} from './_kinesis/KinesisShardConsumer.ts';
+import type {KinesisShardConsumer} from './_kinesis/KinesisShardConsumer.ts';
+import {KinesisReadPacer} from './_kinesis/KinesisReadPacer.ts';
+import {LOCK_RENEWAL_INTERVAL, LOCK_TTL_MS} from './_kinesis/constants.ts';
 
 const logger = new Logger('KinesisQueue', LogLevel.INFO)
 
-interface KinesisConfig {
+export interface KinesisConfig<ID = unknown> {
     instanceId?: string;
     shardLockProvider: IShardLockProvider;
     notifier?: QueueNotifier;
     signal?: AbortSignal;
-    /** Default partition key generator. Defaults to message.type. */
-    defaultPartitionKey?: (message: BaseMessage<any>) => string;
+
+    defaultPartitionKey?: (message: BaseMessage<ID>) => string;
     /** Consumer-side adaptive processing strategy */
     adaptiveStrategy?: IAdaptiveStrategy;
+    kinesisClient?: KinesisClient;
+    shardManager?: KinesisShardManager;
+    createConsumer?: (config: ConsumerConfig<ID>) => KinesisShardConsumer<ID>;
+    waitForParents?: boolean;
+    shutdownTimeoutMs?: number;
+    processorTimeoutMs?: number;
+
+    quarantineMalformed?: MalformedSink;
+    minReadIntervalMs?: number;
 }
 
 /**
@@ -83,8 +95,7 @@ export class KinesisQueue<ID> implements IMessageQueue<ID> {
 
     // Utility instances
     private shardManager: KinesisShardManager;
-    private taskProcessor: KinesisMessageProcessor<ID>;
-    private shardRebalancer: KinesisShardRebalancer;
+    private shardRebalancer: KinesisShardRebalancer<ID>;
     private readonly shardLockProvider: IShardLockProvider;
 
     // Stats tracking
@@ -94,14 +105,28 @@ export class KinesisQueue<ID> implements IMessageQueue<ID> {
     }>();
     private readonly notifier?: QueueNotifier;
     private readonly signal?: AbortSignal;
-    private readonly config: KinesisConfig;
+    private readonly config: KinesisConfig<ID>;
+    private shutdownOperation?: Promise<void>;
+    private readonly activeBatches = new Set<Promise<unknown>>();
+    private readonly pacingStop = new AbortController();
+    private readonly readPacer?: KinesisReadPacer;
 
-    constructor(config: KinesisConfig) {
+    get processorTimeoutMs() { return this.config.processorTimeoutMs; }
+
+    constructor(config: KinesisConfig<ID>) {
+        const {processorTimeoutMs} = config;
+        if (processorTimeoutMs !== undefined && (!Number.isSafeInteger(processorTimeoutMs) || processorTimeoutMs < 1 || processorTimeoutMs > 2147483647)) {
+            throw new Error('Invalid processor timeout');
+        }
+        if (config.shutdownTimeoutMs !== undefined && (!Number.isSafeInteger(config.shutdownTimeoutMs) || config.shutdownTimeoutMs < 1)) {
+            throw new Error('Shutdown timeout must be a positive integer');
+        }
         this.config = config;
+        if (config.minReadIntervalMs !== undefined) this.readPacer = new KinesisReadPacer(config.minReadIntervalMs);
         this.shardLockProvider = config.shardLockProvider;
         this.notifier = config.notifier;
         this.signal = config.signal;
-        this.kinesis = new KinesisClient({
+        this.kinesis = config.kinesisClient ?? new KinesisClient({
             region: process.env.AWS_REGION
         });
         this.textEncoder = new NodeUtils.TextEncoder();
@@ -109,18 +134,25 @@ export class KinesisQueue<ID> implements IMessageQueue<ID> {
         this.instanceId = config?.instanceId || process.env.INSTANCE_ID || `instance-${Date.now()}`;
 
         // Initialize utilities
-        this.shardManager = new KinesisShardManager(this.kinesis, this.instanceId);
-        this.taskProcessor = new KinesisMessageProcessor<ID>({
-            textDecoder: this.textDecoder,
-            instanceId: this.instanceId
-        });
-        this.shardRebalancer = new KinesisShardRebalancer({
+        this.shardManager = config.shardManager ?? new KinesisShardManager(this.kinesis, this.instanceId);
+        this.shardRebalancer = new KinesisShardRebalancer<ID>({
             instanceId: this.instanceId,
             kinesis: this.kinesis,
+            shardManager: this.shardManager,
+            createConsumer: config.createConsumer,
+            processorTimeoutMs: config.processorTimeoutMs,
+            waitForParents: config.waitForParents,
+            minReadIntervalMs: config.minReadIntervalMs,
+            readPacer: this.readPacer,
+            quarantineMalformed: this.config.quarantineMalformed,
             textDecoder: this.textDecoder,
             isRunningCheck: () => this.isRunning,
             isShardHeldCheck: (streamId, shardId) => this.heldShardsByStream.get(streamId)?.has(shardId) || false,
-            onShardLost: (streamId, shardId) => this.handleShardLost(streamId, shardId),
+            onShardLost: (streamId, shardId) => {
+                this.emitLifecycleEvent(this.lifecycleProvider?.onShardEvent, {queue_id: streamId, shard_id: shardId, type:'lease_lost' as const});
+                this.handleShardLost(streamId, shardId);
+            },
+            onShardComplete: (queue_id, shard_id) => this.emitLifecycleEvent(this.lifecycleProvider?.onShardEvent, {queue_id, shard_id, type:'complete' as const}),
             onShardConnected: (streamId, shardId) => {
                 if (this.lifecycleProvider?.onConsumerConnected) {
                     this.emitLifecycleEvent(this.lifecycleProvider.onConsumerConnected, {
@@ -145,8 +177,9 @@ export class KinesisQueue<ID> implements IMessageQueue<ID> {
                 }
             },
             adaptiveStrategy: config.adaptiveStrategy,
-            onPoisonPill: (streamId, shardId, checkpoint, recordCount) => {
-                logger.warn(`[${this.instanceId}] [${streamId}] [${shardId}] Poison pill detected at checkpoint ${checkpoint}, skipped ${recordCount} records`);
+            onRepeatedFailure: (streamId, shardId, checkpoint, recordCount) => {
+                this.emitLifecycleEvent(this.lifecycleProvider?.onShardEvent, {queue_id:streamId, shard_id:shardId, type:'repeated_failure' as const, checkpoint});
+                logger.warn(`[${this.instanceId}] [${streamId}] [${shardId}] Poison pill detected at checkpoint ${checkpoint}, ${recordCount} records remain uncheckpointed`);
             },
             onCheckpoint: (streamId, shardId, checkpoint, recordCount) => {
                 if (this.lifecycleProvider?.onConsumerCheckpoint) {
@@ -209,37 +242,59 @@ export class KinesisQueue<ID> implements IMessageQueue<ID> {
                 })),
         };
 
+        const batches: typeof params.Records[] = [];
+        let batch: typeof params.Records = [];
+        let bytes = 0;
+        for (const record of params.Records) {
+            const size = record.Data.byteLength + Buffer.byteLength(record.PartitionKey);
+            if (size > 10 * 1024 * 1024) throw new Error('Kinesis record exceeds the request byte limit');
+            if (batch.length === 500 || bytes + size > 10 * 1024 * 1024) {
+                batches.push(batch);
+                batch = [];
+                bytes = 0;
+            }
+            batch.push(record);
+            bytes += size;
+        }
+        if (batch.length) batches.push(batch);
+
         const MAX_RETRIES = 3;
         try {
-            let records = [...params.Records];
-            let lastResult;
+            for (const batch of batches) {
+                let records = batch;
+                let lastResult;
 
-            for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-                lastResult = await this.kinesis.send(new PutRecordsCommand({...params, Records: records}));
+                for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+                    lastResult = await this.kinesis.send(new PutRecordsCommand({...params, Records: records}));
 
-                if (!lastResult.FailedRecordCount || lastResult.FailedRecordCount === 0) {
-                    break; // all succeeded
-                }
-
-                // Collect only failed records for retry
-                const failedRecords = records.filter((_, i) => lastResult!.Records![i].ErrorCode);
-                logger.error(`[${this.instanceId}] [${envStreamId}] PutRecords attempt ${attempt + 1}: ${failedRecords.length} failed records`);
-                lastResult.Records?.forEach((record, index) => {
-                    if (record.ErrorCode) {
-                        logger.error(`[${this.instanceId}] [${envStreamId}] Record ${index} failed: ${record.ErrorCode} - ${record.ErrorMessage}`);
+                    if (lastResult.FailedRecordCount === undefined) throw new Error('Kinesis did not report publication outcomes');
+                    if (!lastResult.Records || lastResult.Records.length !== records.length ||
+                        lastResult.Records.some(record => !record.ErrorCode && (!record.ShardId || !record.SequenceNumber)) ||
+                        lastResult.Records.filter(record => record.ErrorCode).length !== lastResult.FailedRecordCount) {
+                        throw new Error('Kinesis returned incomplete publication outcomes');
                     }
-                });
+                    if (lastResult.FailedRecordCount === 0) {
+                        break;
+                    }
 
-                records = failedRecords;
+                    const failedRecords = records.filter((_, i) => lastResult!.Records![i].ErrorCode);
+                    logger.error(`[${this.instanceId}] [${envStreamId}] PutRecords attempt ${attempt + 1}: ${failedRecords.length} failed records`);
+                    lastResult.Records?.forEach((record, index) => {
+                        if (record.ErrorCode) {
+                            logger.error(`[${this.instanceId}] [${envStreamId}] Record ${index} failed: ${record.ErrorCode} - ${record.ErrorMessage}`);
+                        }
+                    });
 
-                if (attempt < MAX_RETRIES - 1) {
-                    await new Promise(resolve => setTimeout(resolve, 200 * Math.pow(2, attempt)));
+                    records = failedRecords;
+
+                    if (attempt < MAX_RETRIES - 1) {
+                        await new Promise(resolve => setTimeout(resolve, 200 * Math.pow(2, attempt)));
+                    }
                 }
-            }
 
-            // After retries, if still have failures, throw
-            if (lastResult?.FailedRecordCount && lastResult.FailedRecordCount > 0) {
-                throw new Error(`Failed to publish ${records.length} records to ${envStreamId} after ${MAX_RETRIES} attempts`);
+                if (lastResult?.FailedRecordCount && lastResult.FailedRecordCount > 0) {
+                    throw new Error(`Failed to publish ${records.length} records to ${envStreamId} after ${MAX_RETRIES} attempts`);
+                }
             }
 
             logger.info(`[${this.instanceId}] [${envStreamId}] Produced ${messages.length} messages.`);
@@ -288,7 +343,8 @@ export class KinesisQueue<ID> implements IMessageQueue<ID> {
      * @param streamId - The Kinesis stream name (base name)
      * @param processor - Function to process the messages
      */
-    async consumeMessagesStream<T = void>(streamId: QueueName, processor: Processor<ID, T>, signal?: AbortSignal): Promise<T> {
+    async consumeMessagesStream(streamId: QueueName, processor: Processor<ID>, signal?: AbortSignal): Promise<void> {
+        if (this.shutdownOperation) throw new Error('Kinesis queue is shutting down');
         const envStreamId = getEnvironmentQueueName(streamId); // Use prefixed name
         logger.info(`[${this.instanceId}] Starting task consumption for stream: ${envStreamId}`);
 
@@ -312,7 +368,7 @@ export class KinesisQueue<ID> implements IMessageQueue<ID> {
 
         if (abortSignal?.aborted) {
             logger.warn(`[${this.instanceId}] [${envStreamId}] Cannot start consumption - already aborted`);
-            return undefined as T;
+            return;
         }
 
         this.isRunning = true;
@@ -334,15 +390,27 @@ export class KinesisQueue<ID> implements IMessageQueue<ID> {
             .catch(err => {
                 logger.error(`[${this.instanceId}] [${envStreamId}] CRITICAL: Rebalancing loop failed unexpectedly:`, err);
             });
-        return undefined as T;
+        return;
     }
 
     /**
      * Stops consuming messages and actively releases all tracked shard locks.
      */
     async shutdown(): Promise<void> {
+        this.pacingStop.abort();
+        this.shutdownOperation ??= this.finishShutdown();
+        if (this.config.shutdownTimeoutMs === undefined) return this.shutdownOperation;
+        const operation = this.shutdownOperation;
+        const timeoutMs = this.config.shutdownTimeoutMs;
+        return new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error(`Kinesis shutdown exceeded ${timeoutMs}ms`)), timeoutMs);
+            operation.then(() => { clearTimeout(timer); resolve(); }, error => { clearTimeout(timer); reject(error); });
+        });
+    }
+
+    private async finishShutdown(): Promise<void> {
         logger.info(`[${this.instanceId}] Initiating shutdown...`);
-        if (!this.isRunning) {
+        if (!this.isRunning && this.shardLeasers.size === 0 && !this.activeBatches.size) {
             logger.info(`[${this.instanceId}] Shutdown already in progress or completed.`);
             return;
         }
@@ -385,7 +453,8 @@ export class KinesisQueue<ID> implements IMessageQueue<ID> {
         }
 
         // Stop all active consumers in the rebalancer
-        this.shardRebalancer.stopAllConsumers();
+        await this.shardRebalancer.stopAllConsumers();
+        await Promise.allSettled([...this.activeBatches]);
 
         const releasePromises: Promise<void>[] = [];
         logger.info(`[${this.instanceId}] Releasing actively tracked locks...`);
@@ -420,7 +489,6 @@ export class KinesisQueue<ID> implements IMessageQueue<ID> {
         // Wait for all release attempts to settle
         const results = await Promise.allSettled(releasePromises);
         logger.info(`[${this.instanceId}] Lock release attempts completed (${results.filter(r => r.status === 'fulfilled').length} success, ${results.filter(r => r.status === 'rejected').length} failed)`);
-
 
         // Cleanup leasers (stop heartbeats etc.)
         logger.info(`[${this.instanceId}] Cleaning up shard leasers (${this.shardLeasers.size})`);
@@ -457,71 +525,88 @@ export class KinesisQueue<ID> implements IMessageQueue<ID> {
      * @param limit Maximum number of messages to process
      * @returns void
      */
-    async consumeMessagesBatch<T = void>(streamId: QueueName, processor: Processor<ID, T>, limit: number = 10): Promise<T> {
+    async consumeMessagesBatch(streamId: QueueName, processor: Processor<ID>, limit: number = 10): Promise<void> {
+        if (this.shutdownOperation) throw new Error('Kinesis queue is shutting down');
+        const operation = this.consumeBatch(streamId, processor, limit);
+        this.activeBatches.add(operation);
+        try {
+            return await operation;
+        } finally {
+            this.activeBatches.delete(operation);
+        }
+    }
+
+    private async consumeBatch(streamId: QueueName, processor: Processor<ID>, limit: number): Promise<void> {
         streamId = getEnvironmentQueueName(streamId);
         try {
-            // List all shards using the utility
-            const availableShards = await this.shardManager.listShards(streamId);
+            const shardLeaser = new ShardLeaser(this.shardLockProvider, streamId, this.instanceId, LOCK_TTL_MS, {mode: 'batch'});
+            const availableShards = await this.shardManager.listEligibleShards(streamId, shardLeaser, this.config.waitForParents);
             if (!availableShards.length) {
-                return undefined as T;
+                return;
             }
 
-            // Process up to 'limit' records across all shards (max per constant)
             let processedCount = 0;
-            for (const shardId of availableShards.slice(0, MAX_SHARDS_PER_BATCH)) {
+            for (const shardId of availableShards) {
+                if (this.shutdownOperation) break;
                 if (processedCount >= limit) break;
-
-                // Create a shardLeaser if it doesn't exist
-                if (!this.shardLeasers.has(streamId)) {
-                    this.shardLeasers.set(
-                        streamId,
-                        new ShardLeaser(this.shardLockProvider, streamId, this.instanceId)
-                    );
-                }
-
-                const shardLeaser = this.shardLeasers.get(streamId)!;
-                const checkpoint = await shardLeaser.getCheckpoint(shardId);
-
-                // Get iterator for batch processing
-                const shardIterator = await this.getBatchProcessingIterator(
-                    streamId,
-                    shardId,
-                    checkpoint
-                );
-
-                if (!shardIterator) continue;
-
-                // Get records from this shard
-                const recordsResponse = await this.kinesis.send(
-                    new GetRecordsCommand({
+                if (!(await shardLeaser.acquireLock(shardId))) continue;
+                const lost = new AbortController();
+                const signal = AbortSignal.any([lost.signal, this.pacingStop.signal]);
+                const renew = async () => {
+                    if (lost.signal.aborted) return false;
+                    const held = await shardLeaser.renewLock(shardId).catch(() => false);
+                    if (!held && !lost.signal.aborted) {
+                        lost.abort();
+                        this.emitLifecycleEvent(this.lifecycleProvider?.onShardEvent, {queue_id: streamId, shard_id: shardId, type: 'lease_lost' as const});
+                    }
+                    return !lost.signal.aborted;
+                };
+                let renewal: Promise<void> | undefined;
+                const timer = setInterval(() => {
+                    if (!renewal) renewal = renew().then(() => { renewal = undefined; });
+                }, LOCK_RENEWAL_INTERVAL);
+                try {
+                    const checkpoint = await shardLeaser.getCheckpoint(shardId);
+                    const shardIterator = await this.getBatchProcessingIterator(streamId, shardId, checkpoint);
+                    if (!shardIterator) continue;
+                    const command = new GetRecordsCommand({
                         ShardIterator: shardIterator,
-                        Limit: limit - processedCount
-                    })
-                );
-
-                if (!recordsResponse.Records?.length) continue;
-
-                // Process batch using utility
-                await this.taskProcessor.processBatch(
-                    recordsResponse.Records,
-                    processor,
-                    `kinesis:${streamId}:${shardId}`
-                );
-
-                // Track processed count
-                processedCount += recordsResponse.Records.length;
-
-                // Update checkpoint with last sequence number
-                const lastSequence = recordsResponse.Records[recordsResponse.Records.length - 1].SequenceNumber;
-                if (lastSequence) {
-                    await shardLeaser.setCheckpoint(shardId, lastSequence);
+                        Limit: limit - processedCount,
+                    });
+                    if (this.readPacer && !(await this.readPacer.wait(streamId, shardId, signal))) break;
+                    this.readPacer?.markStarted(streamId, shardId);
+                    const recordsResponse = await this.kinesis.send(command);
+                    signal.throwIfAborted();
+                    if (!recordsResponse.Records) throw new Error('Kinesis did not return records');
+                    if (recordsResponse.Records?.length) {
+                        const batch = await decodeBatch<ID>(`${streamId}:${shardId}`, recordsResponse.Records, this.config.quarantineMalformed);
+                        if (!(await renew())) throw new Error('Lost lease before delivery');
+                        signal.throwIfAborted();
+                        const result = batch.messages.length ? await processor(`kinesis:${streamId}:${shardId}`, batch.messages, signal) : undefined;
+                        const count = batch.prefix(result);
+                        processedCount += count;
+                        const lastSequence = recordsResponse.Records[count - 1]?.SequenceNumber;
+                        if (!lastSequence) throw new Error('Record batch has no final sequence number');
+                        if (!(await renew())) throw new Error('Cannot checkpoint without an active lease');
+                        await shardLeaser.setCheckpoint(shardId, lastSequence);
+                        if (count < recordsResponse.Records.length) throw new Error("Incomplete batch");
+                    }
+                    if (!recordsResponse.NextShardIterator) {
+                        if (!(await renew())) throw new Error('Cannot complete shard without an active lease');
+                        await shardLeaser.markShardComplete(shardId);
+                        this.emitLifecycleEvent(this.lifecycleProvider?.onShardEvent, {queue_id: streamId, shard_id: shardId, type:'complete' as const});
+                    }
+                } finally {
+                    clearInterval(timer);
+                    await renewal;
+                    await shardLeaser.releaseLock(shardId);
                 }
             }
         } catch (error) {
             logger.error(`Error processing batch from Kinesis stream ${streamId}:`, error);
             throw error;
         }
-        return undefined as T;
+        return;
     }
 
     private emitLifecycleEvent<T>(
@@ -555,11 +640,10 @@ export class KinesisQueue<ID> implements IMessageQueue<ID> {
         }
     }
 
-
-    private generatePartitionKey<ID>(message: BaseMessage<ID>): string {
-        return message.partition_key
-            ?? this.config.defaultPartitionKey?.(message)
-            ?? message.type;
+    private generatePartitionKey(message: BaseMessage<ID>): string {
+        if (message.partition_key !== undefined) return message.partition_key;
+        if (this.config.defaultPartitionKey) return this.config.defaultPartitionKey(message);
+        return message.id == null ? crypto.randomUUID() : String(message.id);
     }
 
     /**
@@ -589,8 +673,7 @@ export class KinesisQueue<ID> implements IMessageQueue<ID> {
             );
 
             if (!response.ShardIterator) {
-                logger.warn(`${logPrefix} Failed to get batch processing iterator`);
-                return undefined;
+                throw new Error(`${logPrefix} Failed to get batch processing iterator`);
             }
 
             logger.debug(`${logPrefix} Successfully obtained batch processing iterator`);
@@ -598,10 +681,8 @@ export class KinesisQueue<ID> implements IMessageQueue<ID> {
 
         } catch (error) {
             logger.error(`${logPrefix} Error getting batch processing iterator:`, error);
-            return undefined;
+            throw error;
         }
     }
 
-
 }
-

@@ -7,7 +7,6 @@ import type {ITaskLifecycleProvider} from "../core/lifecycle.js";
 const logger = new Logger('PrismaAdapter', LogLevel.INFO);
 const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
 
-
 // ---- Type utilities ----
 
 /** A Prisma client that is guaranteed to have model delegate K. */
@@ -29,11 +28,8 @@ type EnsureModelShape<Delegate, Needed> =
  * Prisma task storage adapter for @supergrowthai/tq.
  *
  * @description Persists scheduled tasks to any Prisma model with status tracking.
- * Uses application-level locking designed for single-instance deployments.
  *
- * @use-case Single-instance production deployments with Prisma ORM
- * @multi-instance NOT SAFE - designed for single-instance use.
- *   For multi-instance deployments, implement a distributed locking strategy
+
  *   or use a Kinesis-based solution with Redis lock provider.
  * @persistence Full - tasks stored in database until processed/expired
  * @requires Prisma client with a model matching CronTask structure
@@ -138,69 +134,28 @@ export class PrismaAdapter<
     async addTasksToScheduled(tasks: CronTask<TId>[]): Promise<CronTask<TId>[]> {
         if (!tasks.length) return [];
 
-        // Performance hint for high-throughput scenarios
-        if (tasks.length > 50) {
-            logger.warn(`[PrismaAdapter] Processing ${tasks.length} tasks sequentially (O(n) round-trips). For Postgres/MySQL, override addTasksToScheduled with createMany for better performance.`);
-        }
-
-        // Sequential creates for broad DB compatibility (SQLite, CockroachDB, etc.)
-        // Override this method for batch optimization on Postgres/MySQL
-        const results: CronTask<TId>[] = [];
-        for (const task of tasks) {
-            try {
-                await this.delegate.create({
-                    data: {
-                        ...task,
-                        id: task.id || this.generateId(),
-                        status: task.status || 'scheduled',
-                        retries: task.retries || 0,
-                        created_at: task.created_at || new Date(),
-                        updated_at: new Date(),
-                        processing_started_at: task.processing_started_at || new Date()
-                    }
-                });
-                results.push(task);
-            } catch (error: unknown) {
-                logger.warn(`Task skipped (likely duplicate): ${error}`);
-            }
-        }
-        return results;
+        return this.prismaClient.$transaction(tasks.map(task =>
+            this.delegate.create({data: {...task, id: task.id ?? this.generateId(), updated_at: new Date()}})));
     }
 
-    // TODO(P3): Use UPDATE ... RETURNING for atomic claim instead of find() + update().
-    //   Multiple workers can pick up the same tasks. Dedup via cache is best-effort.
-    async getMatureTasks(timestamp: number): Promise<CronTask<TId>[]> {
-        const staleTimestamp = Date.now() - TWO_DAYS_MS;
+    async scheduleTasks(tasks: CronTask<TId>[]) {
+        return this.addTasksToScheduled(tasks);
+    }
 
-        await this.delegate.updateMany({
-            where: {
-                status: 'processing',
-                processing_started_at: {lt: new Date(staleTimestamp)}
-            },
-            data: {status: 'scheduled'}
-        });
+    async scan(queue: CronTask<TId>['queue_id'], status: CronTask<TId>['status'], limit: number, before?: Date): Promise<CronTask<TId>[]> {
+        const field = status === 'scheduled' ? 'execute_at' : 'lease_until';
+        return this.delegate.findMany({where: {queue_id: queue, status, ...(before ? {[field]: {lte: before}} : {})},
+            orderBy: [{[field]: 'asc'}, {id: 'asc'}], take: limit});
+    }
 
-        const tasks = await this.delegate.findMany({
-            where: {
-                status: 'scheduled',
-                execute_at: {lte: new Date(timestamp)}
-            },
-            take: 1000,
-            orderBy: {execute_at: 'asc'}
-        });
-
-        if (tasks.length > 0) {
-            const taskIds = tasks.map((t: any) => t.id);
-            await this.delegate.updateMany({
-                where: {id: {in: taskIds}},
-                data: {
-                    status: 'processing',
-                    processing_started_at: new Date()
-                }
-            });
-        }
-
-        return tasks;
+    async transition(task: CronTask<TId>, patch: Partial<CronTask<TId>>, guard?: 'live' | 'expired'): Promise<boolean> {
+        if (task.id == null) throw new Error('Missing task identity');
+        const now = new Date();
+        const result = await this.delegate.updateMany({where: {
+            id: task.id, status: task.status, revision: task.revision ?? null,
+            ...(guard ? {lease_until: guard === 'live' ? {gt: now} : {lte: now}} : {})
+        }, data: {...patch, updated_at: now}});
+        return result.count === 1;
     }
 
     async markTasksAsProcessing(tasks: CronTask<TId>[], processingStartedAt: Date): Promise<void> {
@@ -208,7 +163,7 @@ export class PrismaAdapter<
         if (!taskIds.length) return;
 
         await this.delegate.updateMany({
-            where: {id: {in: taskIds}},
+            where: {id: {in: taskIds}, revision: null, status: {in: ['scheduled','processing']}},
             data: {
                 status: 'processing',
                 processing_started_at: processingStartedAt,
@@ -227,8 +182,8 @@ export class PrismaAdapter<
         if (hasAnyResult) {
             // Any task carries a result → unified $transaction for entire batch (1 round-trip)
             await this.prismaClient.$transaction(
-                tasksWithIds.map(t => this.delegate.update({
-                    where: {id: t.id},
+                tasksWithIds.map(t => this.delegate.updateMany({
+                    where: {id: t.id, revision: null, status: {in: ['scheduled','processing']}},
                     data: {
                         status: 'executed',
                         updated_at: now,
@@ -239,7 +194,7 @@ export class PrismaAdapter<
         } else {
             // No results in batch → single updateMany (1 server op, 1 round-trip)
             await this.delegate.updateMany({
-                where: {id: {in: tasksWithIds.map(t => t.id!)}},
+                where: {id: {in: tasksWithIds.map(t => t.id!)}, revision:null, status: {in:['scheduled','processing']}},
                 data: {status: 'executed', updated_at: now}
             });
         }
@@ -260,7 +215,7 @@ export class PrismaAdapter<
                 for (const {id, updates} of updatesList) {
                     await (prisma as any)[this.taskTableName]
                         .update({
-                            where: {id: id},
+                            where: {id: id, revision:null},
                             data: {...updates, updated_at: new Date()}
                         });
                 }
@@ -273,26 +228,15 @@ export class PrismaAdapter<
         const now = new Date();
         const delegate = this.delegate;
 
-        // Each task may have different status/execute_at/execution_stats,
-        // so per-task upsert is unavoidable. Wrapped in a transaction for atomicity.
-        await this.prismaClient
-            .$transaction(
-                tasks.map(task => delegate.upsert({
-                    where: {id: task.id},
-                    create: {
-                        ...task,
-                        created_at: task.created_at || now,
-                        updated_at: now,
-                        processing_started_at: task.processing_started_at || now
-                    },
-                    update: {
-                        status: task.status,
-                        execute_at: task.execute_at,
-                        execution_stats: task.execution_stats,
-                        updated_at: now
-                    }
-                }))
-            );
+        await this.prismaClient.$transaction(async prisma => {
+            const model = prisma[this.taskTableName];
+            for (const task of tasks) {
+                const id = task.id ?? this.generateId();
+                await model.upsert({where: {id}, create: {...task, id, updated_at: now}, update: {}});
+                await model.updateMany({where: {id, revision: null, status: {in:['scheduled','processing']}},
+                    data: {status: task.status, execute_at: task.execute_at, execution_stats: task.execution_stats, updated_at: now}});
+            }
+        });
     }
 
     async getCleanupStats(): Promise<{ orphanedTasks: number; expiredTasks: number }> {
@@ -314,17 +258,9 @@ export class PrismaAdapter<
     }
 
     async cleanupTasks(orphanedBefore: Date, expiredBefore: Date): Promise<void> {
-        await Promise.all([
-            this.delegate.deleteMany({
-                where: {
-                    status: 'processing',
-                    processing_started_at: {lt: orphanedBefore}
-                }
-            }),
-            this.delegate.deleteMany({
-                where: {expires_at: {lt: expiredBefore}}
-            })
-        ]);
+        await this.delegate.deleteMany({where: {
+            status: {in: ['executed', 'expired', 'discarded']}, expires_at: {lt: expiredBefore}
+        }});
     }
 
     generateId(): TId {

@@ -30,7 +30,7 @@ export class RedisClusterShardLockProvider implements IShardLockProvider {
 
     async acquireLock(shardId: string, instanceId: string, lockTTLMs: number) {
         const result = await this.client.set(
-            `kinesis:lock:${shardId}`,
+            `kinesis:{${shardId}}:lock`,
             instanceId,
             'PX',
             lockTTLMs,
@@ -40,12 +40,21 @@ export class RedisClusterShardLockProvider implements IShardLockProvider {
         return result === 'OK';
     }
 
-    async setCheckpoint(shardId: string, sequenceNumber: string) {
-        await this.client.set(`kinesis:checkpoint:${shardId}`, sequenceNumber);
+    private checkpointKey(id: string) {
+        return `kinesis:{${id.replace(/:shard-end$/, '')}}:${id.endsWith(':shard-end') ? 'end' : 'checkpoint'}`;
+    }
+
+    async setCheckpoint(id: string, sequenceNumber: string, owner: string | undefined) {
+        if (!owner) throw new Error('Missing lease');
+        const held = await this.client.eval(`
+            if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+            redis.call('SET', KEYS[2], ARGV[2])
+            return 1`, 2, `kinesis:{${id.replace(/:shard-end$/, '')}}:lock`, this.checkpointKey(id), owner, sequenceNumber);
+        if (!held) throw new Error('Lost shard lease');
     }
 
     async getCheckpoint(shardId: string): Promise<string | null> {
-        return this.client.get(`kinesis:checkpoint:${shardId}`);
+        return (await this.client.get(this.checkpointKey(shardId))) ?? this.client.get(`kinesis:checkpoint:${shardId}`);
     }
 
     async renewLock(shardId: string, instanceId: string, lockTTLMs: number): Promise<boolean> {
@@ -60,7 +69,7 @@ export class RedisClusterShardLockProvider implements IShardLockProvider {
         const result = await this.client.eval(
             lua,
             1,
-            `kinesis:lock:${shardId}`,
+            `kinesis:{${shardId}}:lock`,
             instanceId,
             lockTTLMs.toString()
         );
@@ -75,7 +84,7 @@ export class RedisClusterShardLockProvider implements IShardLockProvider {
         return 0
       end
     `;
-        await this.client.eval(lua, 1, `kinesis:lock:${key}`, instanceId);
+        await this.client.eval(lua, 1, `kinesis:{${key}}:lock`, instanceId);
     }
 
     async sendHeartbeat(streamId: string, instanceId: string, ttlMs: number): Promise<void> {
@@ -104,4 +113,3 @@ export class RedisClusterShardLockProvider implements IShardLockProvider {
             .sort(); // Sort for consistent ordering
     }
 }
-

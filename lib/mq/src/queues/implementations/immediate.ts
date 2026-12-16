@@ -1,3 +1,4 @@
+import {acknowledgedIds} from "../../core";
 import {
     BaseMessage,
     getEnvironmentQueueName,
@@ -25,35 +26,14 @@ const logger = new Logger('ImmediateQueue', LogLevel.INFO);
  * @important A processor MUST be registered via consumeMessagesStream BEFORE
  * calling addMessages, otherwise an error will be thrown.
  *
- * ## execute_at / backoff behavior (design decision)
- *
- * ImmediateQueue does NOT respect `execute_at`. All messages — including retry
- * tasks with future `execute_at` — are processed immediately inside addMessages().
- * This is intentional:
- *
- * - **Why not defer?** Adding setTimeout/deferred delivery was considered but adds
- *   complexity (timer management, cleanup on shutdown) for a test-only queue.
- * - **Retry tasks work correctly:** TaskHandler's postProcessTasks re-enqueues
- *   retries to MQ after persisting to DB with status='processing'. ImmediateQueue
- *   fires them immediately, which means exponential backoff delays are not enforced.
- *   This is acceptable for test/dev usage.
- * - **For backoff-sensitive tests:** Use InMemoryQueue instead, which gates on
- *   `execute_at <= now` in its consume loop and correctly enforces retry delays.
- *
- * @example
- * ```typescript
- * const queue = new ImmediateQueue();
- * queue.register('my-queue');
- * await queue.consumeMessagesStream('my-queue', async (id, msgs) => { ... });
- * await queue.addMessages('my-queue', [message]); // Processed immediately
- * ```
  */
 export class ImmediateQueue<ID> implements IMessageQueue<ID> {
     private isRunning: boolean = false;
-    private processors: Map<QueueName, MessageConsumer<ID, unknown>> = new Map();
+    private processors: Map<QueueName, MessageConsumer<ID>> = new Map();
     private registeredQueues: Set<QueueName> = new Set();
     private lifecycleProvider?: IQueueLifecycleProvider;
     private lifecycleMode: 'sync' | 'async' = 'async';
+    private readonly active = new Set<Promise<unknown>>();
     private consumerId: string;
 
     constructor() {
@@ -126,12 +106,12 @@ export class ImmediateQueue<ID> implements IMessageQueue<ID> {
      * @param processor - Function to process the messages
      * @param signal - Optional AbortSignal to stop consumption
      */
-    async consumeMessagesStream<T = void>(queueId: QueueName, processor: MessageConsumer<ID, T>, signal?: AbortSignal): Promise<T> {
+    async consumeMessagesStream(queueId: QueueName, processor: MessageConsumer<ID>, signal?: AbortSignal): Promise<void> {
         queueId = getEnvironmentQueueName(queueId);
 
         if (!this.isRunning || signal?.aborted) {
             logger.warn(`Cannot register processor for queue ${queueId}: queue is shutting down or aborted`);
-            return undefined as T;
+            return;
         }
 
         if (!this.registeredQueues.has(queueId)) {
@@ -174,7 +154,7 @@ export class ImmediateQueue<ID> implements IMessageQueue<ID> {
             });
         }
 
-        return undefined as T;
+        return;
     }
 
     /**
@@ -184,14 +164,26 @@ export class ImmediateQueue<ID> implements IMessageQueue<ID> {
      * @param limit Maximum number of messages to process
      * @param messagesOverride Optional messages to process instead of fetching from storage
      */
-    async consumeMessagesBatch<T = void>(
+    async consumeMessagesBatch(
         queueId: QueueName,
-        processor: MessageConsumer<ID, T>,
+        processor: MessageConsumer<ID>,
         limit: number = 10,
         messagesOverride?: BaseMessage<ID>[]
-    ): Promise<T> {
+    ): Promise<void> {
+        const operation = this.deliver(queueId, processor, limit, messagesOverride);
+        this.active.add(operation);
+        try { return await operation; }
+        finally { this.active.delete(operation); }
+    }
+
+    private async deliver(
+        queueId: QueueName,
+        processor: MessageConsumer<ID>,
+        limit: number = 10,
+        messagesOverride?: BaseMessage<ID>[]
+    ): Promise<void> {
         queueId = getEnvironmentQueueName(queueId);
-        if (!this.isRunning) return undefined as T;
+        if (!this.isRunning) return;
 
         if (!this.registeredQueues.has(queueId)) {
             throw new Error(`Queue ${queueId} is not registered`);
@@ -199,7 +191,7 @@ export class ImmediateQueue<ID> implements IMessageQueue<ID> {
 
         try {
             const messages = messagesOverride || [];
-            if (messages.length === 0) return undefined as T;
+            if (messages.length === 0) return;
 
             // Emit onMessageConsumed for each message
             if (this.lifecycleProvider?.onMessageConsumed) {
@@ -219,10 +211,13 @@ export class ImmediateQueue<ID> implements IMessageQueue<ID> {
                 }
             }
 
-            const result = await processor(`immediate:${queueId}`, messages);
+            const batch = messages.map(m => ({...m, delivery_id: crypto.randomUUID()}));
+            const result = await processor(`immediate:${queueId}`, batch);
+            const ack = acknowledgedIds(result);
+            if (batch.some(m => !ack.has(m.delivery_id))) throw new Error('Unresolved immediate delivery');
 
             logger.info(`Processed ${messages.length} messages from immediate queue ${queueId}`);
-            return result;
+            return;
         } catch (error) {
             logger.error(`Error processing messages from immediate queue ${queueId}:`, error);
             throw error;
@@ -249,6 +244,8 @@ export class ImmediateQueue<ID> implements IMessageQueue<ID> {
      */
     async shutdown(): Promise<void> {
         this.isRunning = false;
+        await Promise.allSettled([...this.active]);
+        this.isRunning = false;
         this.processors.clear();
         logger.info('Immediate queue shut down');
     }
@@ -263,4 +260,3 @@ export class ImmediateQueue<ID> implements IMessageQueue<ID> {
         logger.info(`Registered queue ${normalizedQueueId}`);
     }
 }
-

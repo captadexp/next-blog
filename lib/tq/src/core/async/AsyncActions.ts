@@ -2,10 +2,10 @@ import {Logger, LogLevel} from "@supergrowthai/utils";
 import {TaskStore} from "../TaskStore.js";
 import {Actions} from "../Actions.js";
 import {IMessageQueue, QueueName} from "@supergrowthai/mq";
-import {tId} from "../../utils/task-id-gen.js";
+import {executionKey, tId} from "../../utils/task-id-gen.js";
 import {CronTask} from "../../adapters";
 import {TaskQueuesManager} from "../TaskQueuesManager.js";
-import {computeRetryDecision} from "./retry-utils.js";
+import {computeRetryDecision, retryPolicy} from "./retry-utils.js";
 import type {IEntityProjectionProvider, EntityProjectionConfig, EntityTaskProjection} from "../entity/IEntityProjectionProvider.js";
 import {buildProjection, syncProjections} from "../entity/IEntityProjectionProvider.js";
 import type {FlowMiddleware} from "../flow/FlowMiddleware.js";
@@ -47,7 +47,7 @@ export class AsyncActions<ID = any> {
      */
     async onPromiseFulfilled(): Promise<void> {
         // Extract this task's results (NO batch context for async tasks)
-        const results = this.actions.extractTaskActions(this.taskId);
+        const results = this.actions.extractTaskActions(executionKey(this.task));
 
         // If task didn't call success or fail, default to fail (forgetful executor)
         const hasCompletion = results.successTasks.length > 0 || results.failedTasks.length > 0;
@@ -118,10 +118,10 @@ export class AsyncActions<ID = any> {
                 const finalFailedTasks: CronTask<ID>[] = [];
                 for (const failedTask of results.failedTasks) {
                     const executor = this.taskQueue.getExecutor(failedTask.queue_id, failedTask.type);
-                    const maxRetries = failedTask.retries ?? executor?.default_retries ?? 0;
+                    const maxRetries = retryPolicy(failedTask, executor).retries;
                     const decision = computeRetryDecision(failedTask, maxRetries);
                     // Only include final failures (no more retries)
-                    if (decision.action !== 'retry' || !decision.retryTask) {
+                    if (decision.action !== 'retry') {
                         finalFailedTasks.push(failedTask);
                     }
                 }
@@ -141,7 +141,7 @@ export class AsyncActions<ID = any> {
                     }
                 }
             } catch (err) {
-                logger.error(`[AsyncActions] Flow middleware failed (non-fatal): ${err}`);
+                throw err;
             }
         }
 
@@ -156,13 +156,13 @@ export class AsyncActions<ID = any> {
      */
     private async processFailedTaskWithRetry(failedTask: CronTask<ID>): Promise<void> {
         const executor = this.taskQueue.getExecutor(failedTask.queue_id, failedTask.type);
-        const maxRetries = failedTask.retries ?? executor?.default_retries ?? 0;
+        const maxRetries = retryPolicy(failedTask, executor).retries;
         const decision = computeRetryDecision(failedTask, maxRetries);
-        const willRetry = decision.action === 'retry' && !!decision.retryTask;
+        const willRetry = decision.action === 'retry';
 
         if (willRetry) {
-            logger.info(`[AsyncActions] Retrying async task ${this.taskId} (attempt ${(decision.retryTask!.execution_stats?.retry_count as number) || 0})`);
-            await this.taskStore.updateTasksForRetry([decision.retryTask!]);
+            logger.info(`[AsyncActions] Retrying async task ${this.taskId} (attempt ${(decision.retryTask.execution_stats?.retry_count as number) || 0})`);
+            await this.taskStore.updateTasksForRetry([decision.retryTask]);
         } else {
             logger.info(`[AsyncActions] Async task ${this.taskId} exhausted retries, marking as failed`);
             await this.taskStore.markTasksAsFailed([failedTask]);
@@ -186,116 +186,18 @@ export class AsyncActions<ID = any> {
         }
     }
 
-    /**
-     * Schedule new tasks - replicates the logic from task-handler's addTasks
-     */
     private async scheduleNewTasks(tasks: CronTask<ID>[]): Promise<void> {
-        const now = new Date();
-        const immediate: { [key in QueueName]?: CronTask<ID>[] } = {};
-        const future: CronTask<ID>[] = [];
 
-        // Split tasks by timing
-        for (const task of tasks) {
-            const timeDiff = (task.execute_at.getTime() - now.getTime()) / 1000 / 60; // in minutes
-
-            if (timeDiff > 2) {
-                // Future task - goes to database
-                future.push(task);
-            } else {
-                // Immediate task - goes to message queue
-                const queue = task.queue_id;
-                if (!immediate[queue]) {
-                    immediate[queue] = [];
-                }
-                immediate[queue].push(task);
-            }
-        }
-
-        // Process immediate tasks
-        const iQueues = Object.keys(immediate) as QueueName[];
-        for (const queue of iQueues) {
-            const queueTasks = immediate[queue]!.map((task) => {
-                const executor = this.taskQueue.getExecutor(task.queue_id, task.type);
-                const shouldStoreOnFailure = executor?.store_on_failure ?? false;
-                const id = shouldStoreOnFailure ? {id: this.generateId()} : {};
-                const partitionKey = executor?.getPartitionKey?.(task);
-                return {...id, ...task, ...(partitionKey ? {partition_key: partitionKey} : {})};
-            });
-
-            // Entity projections for scheduled tasks (mirrors TaskHandler.addTasks pattern)
-            if (this.entityProjection) {
-                try {
-                    const projections = queueTasks
-                        .filter(t => t.entity)
-                        .map(t => buildProjection(t, 'scheduled', {includePayload: this.entityProjectionConfig?.includePayload}))
-                        .filter((p): p is EntityTaskProjection<ID> => p !== null);
-                    await syncProjections(projections, this.entityProjection, logger);
-                } catch (err) {
-                    logger.error(`[AsyncActions] Entity projection failed (non-fatal): ${err}`);
-                }
-            }
-
-            try {
-                await this.messageQueue.addMessages(queue, queueTasks as CronTask<ID>[]);
-                logger.info(`[AsyncActions] Added ${queueTasks.length} immediate tasks to queue ${queue}`);
-            } catch (err) {
-                logger.error(`[AsyncActions] Failed to add tasks to queue ${queue}:`, err);
-                throw err;
-            }
-
-            // Emit onScheduled lifecycle event for each task
-            if (this.lifecycleEmitter?.onScheduled) {
-                for (const task of queueTasks) {
-                    try {
-                        this.lifecycleEmitter.onScheduled(task);
-                    } catch (err) {
-                        logger.error(`[AsyncActions] Lifecycle onScheduled error:`, err);
-                    }
-                }
-            }
-        }
-
-        // Process future tasks
-        if (future.length > 0) {
-            const futureTasks = future.map((task) => {
-                const executor = this.taskQueue.getExecutor(task.queue_id, task.type);
-                const shouldStoreOnFailure = executor?.store_on_failure ?? false;
-                const id = shouldStoreOnFailure ? {id: this.generateId()} : {};
-                const partitionKey = executor?.getPartitionKey?.(task);
-                return {...id, ...task, ...(partitionKey ? {partition_key: partitionKey} : {})};
-            });
-
-            // Entity projections for future scheduled tasks
-            if (this.entityProjection) {
-                try {
-                    const projections = futureTasks
-                        .filter(t => t.entity)
-                        .map(t => buildProjection(t, 'scheduled', {includePayload: this.entityProjectionConfig?.includePayload}))
-                        .filter((p): p is EntityTaskProjection<ID> => p !== null);
-                    await syncProjections(projections, this.entityProjection, logger);
-                } catch (err) {
-                    logger.error(`[AsyncActions] Entity projection failed (non-fatal): ${err}`);
-                }
-            }
-
-            try {
-                await this.taskStore.addTasksToScheduled(futureTasks);
-                logger.info(`[AsyncActions] Added ${futureTasks.length} future tasks to database`);
-            } catch (err) {
-                logger.error(`[AsyncActions] Failed to add tasks to database:`, err);
-                throw err;
-            }
-
-            // Emit onScheduled lifecycle event for future tasks
-            if (this.lifecycleEmitter?.onScheduled) {
-                for (const task of futureTasks) {
-                    try {
-                        this.lifecycleEmitter.onScheduled(task);
-                    } catch (err) {
-                        logger.error(`[AsyncActions] Lifecycle onScheduled error:`, err);
-                    }
-                }
-            }
-        }
+        const {TaskHandler} = await import('../TaskHandler.js');
+        const submitter = new TaskHandler({
+            messageQueue: this.messageQueue,
+            taskQueuesManager: this.taskQueue,
+            storage: this.taskStore.databaseAdapter,
+            flowBarrierProvider: this.flowMiddleware?.barrierProvider,
+            entityProjection: this.entityProjection,
+            entityProjectionConfig: this.entityProjectionConfig
+        });
+        await submitter.addTasks(tasks);
+        for (const task of tasks) this.lifecycleEmitter?.onScheduled?.(task);
     }
 }
