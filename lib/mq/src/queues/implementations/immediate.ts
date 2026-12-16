@@ -1,4 +1,5 @@
 import {acknowledgedIds} from "../../core";
+import {AsyncLocalStorage} from "node:async_hooks";
 import {
     BaseMessage,
     getEnvironmentQueueName,
@@ -28,15 +29,18 @@ const logger = new Logger('ImmediateQueue', LogLevel.INFO);
  *
  */
 export class ImmediateQueue<ID> implements IMessageQueue<ID> {
+    readonly awaitsConsumer = true;
+    private readonly publication = new AsyncLocalStorage<{pending: (() => Promise<void>)[]; open: boolean}>();
     private isRunning: boolean = false;
-    private processors: Map<QueueName, MessageConsumer<ID>> = new Map();
+    private readonly processors = new Map<QueueName, {processor: MessageConsumer<ID>; nestedPublication?: 'deferred'}>();
     private registeredQueues: Set<QueueName> = new Set();
     private lifecycleProvider?: IQueueLifecycleProvider;
     private lifecycleMode: 'sync' | 'async' = 'async';
     private readonly active = new Set<Promise<unknown>>();
     private consumerId: string;
 
-    constructor() {
+    constructor(private readonly maxBatchesPerPublication = 10000) {
+        if (!Number.isSafeInteger(maxBatchesPerPublication) || maxBatchesPerPublication < 1) throw new RangeError('Invalid immediate publication limit');
         this.isRunning = true;
         this.consumerId = `immediate-${process.pid}-${Date.now()}`;
     }
@@ -85,9 +89,39 @@ export class ImmediateQueue<ID> implements IMessageQueue<ID> {
 
         logger.info(`Added ${messages.length} messages to immediate queue ${queueId}`);
 
-        if (this.processors.has(queueId)) {
-            const processor = this.processors.get(queueId)!;
-            await this.consumeMessagesBatch(queueId, processor, messages.length, messages);
+        const registration = this.processors.get(queueId);
+        if (registration) {
+            const {processor, nestedPublication} = registration;
+            if (nestedPublication !== 'deferred') {
+                await this.consumeMessagesBatch(queueId, processor, messages.length, messages);
+                return;
+            }
+            const deliver = () => {
+                if (!this.isRunning) throw new Error('Immediate queue stopped before delivery');
+                return this.consumeMessagesBatch(queueId, processor, messages.length, messages);
+            };
+            const parent = this.publication.getStore();
+            if (parent?.open) {
+                if (parent.pending.length >= this.maxBatchesPerPublication) throw new Error('Immediate publication batch limit exceeded');
+                parent.pending.push(deliver);
+                return;
+            }
+            const publication = {pending: [deliver], open: true};
+            const work = this.publication.run(publication, async () => {
+                const errors: unknown[] = [];
+                try {
+                    for (const batch of publication.pending) {
+                        try { await batch(); } catch (error) { errors.push(error); }
+                    }
+                } finally {
+                    publication.open = false;
+                    publication.pending.length = 0;
+                }
+                if (errors.length === 1) throw errors[0];
+                if (errors.length) throw new AggregateError(errors, 'Immediate publication failed');
+            });
+            this.active.add(work);
+            try { await work; } finally { this.active.delete(work); }
         } else {
             throw new Error(
                 `No processor registered for queue ${queueId}. ` +
@@ -100,13 +134,24 @@ export class ImmediateQueue<ID> implements IMessageQueue<ID> {
         return "immediate";
     }
 
+    async waitForIdle(): Promise<void> {
+        const errors = new Set<unknown>();
+        while (this.active.size) {
+            for (const result of await Promise.allSettled([...this.active])) {
+                if (result.status === 'rejected') errors.add(result.reason);
+            }
+        }
+        if (errors.size) throw new AggregateError(errors, 'Immediate delivery failed');
+    }
+
     /**
      * Registers a processor for the queue
      * @param queueId - The identifier for the queue
      * @param processor - Function to process the messages
      * @param signal - Optional AbortSignal to stop consumption
      */
-    async consumeMessagesStream(queueId: QueueName, processor: MessageConsumer<ID>, signal?: AbortSignal): Promise<void> {
+    async consumeMessagesStream(queueId: QueueName, processor: MessageConsumer<ID>, signal?: AbortSignal,
+                                _batchSize?: number, nestedPublication?: 'deferred'): Promise<void> {
         queueId = getEnvironmentQueueName(queueId);
 
         if (!this.isRunning || signal?.aborted) {
@@ -131,7 +176,7 @@ export class ImmediateQueue<ID> implements IMessageQueue<ID> {
         }
 
         // Store the processor for this queue
-        this.processors.set(queueId, processor);
+        this.processors.set(queueId, {processor, nestedPublication});
         logger.info(`Registered processor for immediate queue ${queueId}`);
 
         // Clean up on abort

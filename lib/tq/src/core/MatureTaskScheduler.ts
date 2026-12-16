@@ -6,7 +6,7 @@ type Patch<ID> = Partial<Task<ID>>;
 type Event = 'dispatch_failed' | 'recovered' | 'stalled' | 'quarantined';
 
 export class MatureTaskScheduler<ID> {
-    private running = new Map<QueueName, Promise<void>>();
+    private running = new Map<QueueName, Promise<number>>();
 
     constructor(
         private readonly store: ITaskStorageAdapter<ID>,
@@ -16,7 +16,11 @@ export class MatureTaskScheduler<ID> {
         private readonly dispatchLeaseMs: number,
     ) {}
 
-    runOnce(queue: QueueName, limit: number, signal?: AbortSignal) {
+    async runOnce(queue: QueueName, limit: number, signal?: AbortSignal): Promise<void> {
+        await this.runCountedPass(queue, limit, signal);
+    }
+
+    runCountedPass(queue: QueueName, limit: number, signal?: AbortSignal): Promise<number> {
         const active = this.running.get(queue);
         if (active) return active;
         const work = this.poll(queue, limit, signal).finally(() => this.running.delete(queue));
@@ -30,10 +34,12 @@ export class MatureTaskScheduler<ID> {
 
     private async poll(queue: QueueName, limit: number, signal?: AbortSignal) {
         const now = new Date();
+        let visited = 0;
         const errors: unknown[] = [];
         for (const status of ['processing', 'finalizing', 'dispatched', 'scheduled'] as const) {
             if (signal?.aborted) break;
             const candidates = await this.store.scan(queue, status, limit, status === 'scheduled' ? new Date() : now);
+            visited += candidates.length;
             for (const task of candidates) {
                 if (signal?.aborted) break;
                 try {
@@ -47,6 +53,7 @@ export class MatureTaskScheduler<ID> {
             }
         }
         if (errors.length) throw new AggregateError(errors, 'Scheduler operations failed');
+        return visited;
     }
 
     private async recover(task: Task<ID>) {

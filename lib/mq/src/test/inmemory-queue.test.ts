@@ -1,7 +1,7 @@
 import {acknowledgeAll} from "../core";
-import {describe, expect, it} from "bun:test";
+import {describe, expect, it, setSystemTime} from "bun:test";
 import type {BaseMessage, IQueueLifecycleProvider, QueueInfo, QueueName} from "../core";
-import {InMemoryQueue} from "../queues";
+import {ImmediateQueue, InMemoryQueue} from "../queues";
 
 declare module "../core/types.js" {
     interface QueueRegistry {
@@ -10,9 +10,65 @@ declare module "../core/types.js" {
 }
 
 describe("simple mq test", () => {
+    it("awaits a nested immediate delivery inside its parent by default", async () => {
+        const queue = new ImmediateQueue<string>();
+        const order: string[] = [];
+        const now = new Date();
+        try {
+            queue.register('test-queue');
+            await queue.consumeMessagesStream('test-queue', async (_, batch) => {
+                const [message] = batch;
+                if (message.id === 'parent') {
+                    order.push('parent started');
+                    await queue.addMessages('test-queue', [{...message, id: 'child'}]);
+                    order.push('parent resumed');
+                } else {
+                    order.push('child handled');
+                }
+                return acknowledgeAll(batch);
+            });
+            await queue.addMessages('test-queue', [{
+                id: 'parent', type: 'test-message', payload: {message: 'parent'}, queue_id: 'test-queue',
+                created_at: now, updated_at: now, execute_at: now, status: 'scheduled'
+            }]);
+            expect(order).toEqual(['parent started', 'child handled', 'parent resumed']);
+        } finally {
+            await queue.shutdown();
+        }
+    });
+    it("retains an unresolved delivery and respects its retry time across drains", async () => {
+        const queue = new InMemoryQueue('manual');
+        const now = new Date('2026-01-01T00:00:00Z');
+        const attempts: string[] = [];
+        setSystemTime(now);
+        try {
+            queue.register('test-queue');
+            await queue.addMessages('test-queue', [{
+                id: 'retry', type: 'test-message', payload: {message: 'retry'}, queue_id: 'test-queue',
+                created_at: now, updated_at: now, execute_at: now, status: 'scheduled'
+            }]);
+            await expect(queue.drainTasks()).rejects.toThrow('No consumer');
+            await queue.consumeMessagesStream('test-queue', async (_, batch) => {
+                const id = batch[0].delivery_id;
+                if (id === undefined) throw new Error('Missing delivery ID');
+                attempts.push(id);
+                return attempts.length === 1 ? {acknowledged: [], retry: [id]} : acknowledgeAll(batch);
+            });
+            await expect(queue.drainTasks()).rejects.toThrow('Unacknowledged');
+            const [originalDelivery] = attempts;
+            await queue.drainTasks();
+            expect(attempts).toEqual([originalDelivery]);
+            setSystemTime(new Date(now.getTime() + 1000));
+            await queue.drainTasks();
+            expect(attempts).toEqual([originalDelivery, originalDelivery]);
+        } finally {
+            setSystemTime();
+            await queue.shutdown();
+        }
+    });
     it("should produce and consume messages", async () => {
         // Setup
-        const queue = new InMemoryQueue();
+        const queue = new InMemoryQueue('manual');
         const queueName: QueueName = "test-queue";
 
         // Register the queue
@@ -59,8 +115,7 @@ describe("simple mq test", () => {
         // Add messages to the queue
         await queue.addMessages(queueName, testMessages);
 
-        // Wait a bit for the consumer to process (InMemoryQueue polls every 1 second)
-        await new Promise(resolve => setTimeout(resolve, 1500));
+        await queue.drainTasks();
 
         // Verify the processor was called
         expect(processorCalled).toBe(true);

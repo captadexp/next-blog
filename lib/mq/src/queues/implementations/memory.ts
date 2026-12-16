@@ -12,7 +12,10 @@ import {Logger, LogLevel} from "@supergrowthai/utils";
 
 const logger = new Logger('InMemoryQueue', LogLevel.INFO);
 
-// Retry configuration
+function isReady(message: BaseMessage<string>, now: Date): boolean {
+    return message.status === 'scheduled' && message.execute_at <= now &&
+        (!message.expires_at || message.expires_at > now);
+}
 
 /**
  * In-memory message queue implementation.
@@ -33,16 +36,18 @@ const logger = new Logger('InMemoryQueue', LogLevel.INFO);
  * ```
  */
 export class InMemoryQueue implements IMessageQueue<string> {
-    private queues: Map<QueueName, BaseMessage<string>[]> = new Map();
+    private readonly queues = new Map<QueueName, (BaseMessage<string> & {delivery_id: string})[]>();
     private isRunning: boolean = false;
     private processingIntervals: Map<QueueName, NodeJS.Timeout> = new Map();
     private registeredQueues: Set<QueueName> = new Set();
     private lifecycleProvider?: IQueueLifecycleProvider;
     private lifecycleMode: 'sync' | 'async' = 'async';
     private readonly active = new Set<Promise<unknown>>();
+    private readonly manualConsumers = new Map<QueueName, {processor: MessageConsumer<string>; batchSize?: number}>();
+    private draining?: {maxBatches?: number; done: Promise<number>};
     private consumerId: string;
 
-    constructor() {
+    constructor(private readonly mode: 'poll' | 'manual' = 'poll') {
         this.consumerId = `memory-${process.pid}-${Date.now()}`;
     }
 
@@ -113,6 +118,7 @@ export class InMemoryQueue implements IMessageQueue<string> {
         signal?: AbortSignal, batchSize?: number
     ): Promise<void> {
         queueId = getEnvironmentQueueName(queueId);
+        if (signal?.aborted) return;
         this.isRunning = true;
 
         if (!this.registeredQueues.has(queueId)) {
@@ -125,7 +131,7 @@ export class InMemoryQueue implements IMessageQueue<string> {
         }
 
         // Set up a polling interval for this queue if not already set
-        if (this.processingIntervals.has(queueId)) {
+        if (this.processingIntervals.has(queueId) || this.manualConsumers.has(queueId)) {
             logger.warn(`Queue ${queueId} already has a consumer registered. Multiple consumers for the same queue may cause unexpected behavior.`);
         } else {
             // Emit consumer connected
@@ -140,18 +146,23 @@ export class InMemoryQueue implements IMessageQueue<string> {
                 );
             }
 
-            const interval = setInterval(async () => {
-                if (this.isRunning && (!signal || !signal.aborted)) {
-                    await this.consumeMessagesBatch(queueId, processor, batchSize).catch(error => logger.error("Delivery failed", error));
-                }
-            }, 1000);
-            this.processingIntervals.set(queueId, interval);
+            if (this.mode === 'manual') {
+                this.manualConsumers.set(queueId, {processor, batchSize});
+            } else {
+                const interval = setInterval(async () => {
+                    if (this.isRunning && (!signal || !signal.aborted)) {
+                        await this.consumeMessagesBatch(queueId, processor, batchSize).catch(error => logger.error("Delivery failed", error));
+                    }
+                }, 1000);
+                this.processingIntervals.set(queueId, interval);
+            }
 
             // Clean up on abort
             if (signal) {
                 signal.addEventListener('abort', () => {
-                    clearInterval(interval);
+                    clearInterval(this.processingIntervals.get(queueId));
                     this.processingIntervals.delete(queueId);
+                    this.manualConsumers.delete(queueId);
 
                     // Emit consumer disconnected
                     if (this.lifecycleProvider?.onConsumerDisconnected) {
@@ -187,15 +198,56 @@ export class InMemoryQueue implements IMessageQueue<string> {
     ): Promise<void> {
         const operation = this.deliver(queueId, processor, limit);
         this.active.add(operation);
-        try { return await operation; }
+        try { await operation; }
         finally { this.active.delete(operation); }
+    }
+
+    get manualDelivery(): boolean {
+        return this.mode === 'manual';
+    }
+
+    drainTasks(options?: {maxBatches: number}): Promise<number> {
+        if (this.mode !== 'manual') throw new Error('drainTasks requires manual consumption');
+        const maxBatches = options?.maxBatches;
+        if (maxBatches !== undefined && (!Number.isSafeInteger(maxBatches) || maxBatches < 1)) {
+            throw new RangeError('maxBatches must be a positive integer');
+        }
+        if (this.draining && this.draining.maxBatches !== maxBatches) {
+            throw new Error('A drain with a different batch limit is already running');
+        }
+        if (!this.draining) {
+            const done = Promise.resolve().then(async () => {
+                let batches = 0;
+                let delivered: boolean;
+                do {
+                    delivered = false;
+                    for (const [queue, messages] of this.queues) {
+                        const consumer = this.manualConsumers.get(queue);
+                        if (consumer) {
+                            if (!this.isRunning) throw new Error('Queue stopped during drain');
+                            if (await this.deliver(queue, consumer.processor, consumer.batchSize)) {
+                                delivered = true;
+                                batches++;
+                                if (batches === maxBatches) return batches;
+                            }
+                        } else {
+                            const now = new Date();
+                            if (messages.some(message => isReady(message, now))) throw new Error(`No consumer for ${queue}`);
+                        }
+                    }
+                } while (delivered);
+                return batches;
+            }).finally(() => { this.draining = undefined; });
+            this.draining = {maxBatches, done};
+        }
+        return this.draining.done;
     }
 
     private async deliver(
         queueId: QueueName,
         processor: MessageConsumer<string>,
         limit: number = 10
-    ): Promise<void> {
+    ): Promise<boolean> {
         queueId = getEnvironmentQueueName(queueId);
 
         if (!this.registeredQueues.has(queueId)) {
@@ -204,11 +256,11 @@ export class InMemoryQueue implements IMessageQueue<string> {
 
         if (!this.queues.has(queueId)) {
             this.queues.set(queueId, []);
-            return;
+            return false;
         }
 
         const queue = this.queues.get(queueId)!;
-        if (queue.length === 0) return;
+        if (queue.length === 0) return false;
 
         const now = new Date();
 
@@ -224,20 +276,15 @@ export class InMemoryQueue implements IMessageQueue<string> {
         }
 
         // Filter messages that are ready to execute (execute_at <= now)
-        const readyMessages = queue.filter(m =>
-            m.status === 'scheduled' &&
-            m.execute_at <= now &&
-            (!m.expires_at || m.expires_at > now)
-        );
+        const readyMessages = queue.filter(message => isReady(message, now));
 
         // Take up to limit messages
         const batch = readyMessages.slice(0, limit);
 
-        if (batch.length === 0) return;
+        if (batch.length === 0) return false;
 
         const taken = new Set(batch);
         this.queues.set(queueId, queue.filter(m => !taken.has(m)));
-        for (const message of batch) message.delivery_id ??= crypto.randomUUID();
 
         // Emit onMessageConsumed for each message
         if (this.lifecycleProvider?.onMessageConsumed) {
@@ -261,10 +308,13 @@ export class InMemoryQueue implements IMessageQueue<string> {
         try {
             const result = await processor(`memory:${queueId}`, batch);
             ack = acknowledgedIds(result);
-            return;
+            if (this.mode === 'manual' && batch.some(message => !ack.has(message.delivery_id))) {
+                throw new Error('Unacknowledged in-memory delivery');
+            }
+            return true;
         } finally {
             for (const message of batch) {
-                if (ack.has(message.delivery_id!)) continue;
+                if (ack.has(message.delivery_id)) continue;
                 message.delivery_attempt = (message.delivery_attempt ?? 0) + 1;
                 message.execute_at = new Date(Date.now() + 1000);
                 this.queues.get(queueId)!.push(message);
@@ -293,6 +343,8 @@ export class InMemoryQueue implements IMessageQueue<string> {
     async shutdown(): Promise<void> {
         this.isRunning = false;
         await Promise.allSettled([...this.active]);
+        if (this.draining) await Promise.allSettled([this.draining.done]);
+        this.manualConsumers.clear();
 
         for (const [queueId, interval] of this.processingIntervals.entries()) {
             clearInterval(interval);

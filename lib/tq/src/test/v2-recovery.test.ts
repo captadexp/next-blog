@@ -1,6 +1,6 @@
 import {InMemoryFlowBarrierProvider} from '../core/flow/InMemoryFlowBarrierProvider';
 import {expect, test, spyOn, beforeAll, afterAll, beforeEach} from 'bun:test';
-import {ImmediateQueue, KinesisQueue, FileShardLockProvider, getEnvironmentQueueName} from '@supergrowthai/mq';
+import {ImmediateQueue, KinesisQueue, FileShardLockProvider, getEnvironmentQueueName, type IMessageQueue} from '@supergrowthai/mq';
 import {MongoDbAdapter, type CronTask} from '../adapters';
 import {MongoClient, ObjectId} from 'mongodb';
 import {MongoMemoryReplSet} from 'mongodb-memory-server';
@@ -75,6 +75,120 @@ function setup() {
     });
     return {handler, registry, store, mq, locks};
 }
+
+function manualHandler(mq: ImmediateQueue<ObjectId>) {
+    const registry = new TaskQueuesManager(mq);
+    const handler = new TaskHandler({messageQueue: mq, taskQueuesManager: registry, storage: store,
+        schedulerMode: 'manual', queues: {[queue]: {batchSize: 1, concurrency: 1}}});
+    return {registry, handler};
+}
+
+test('manual drain completes due MongoDB batches and nested immediate deliveries before returning', async () => {
+    class InlineQueue extends ImmediateQueue<ObjectId> { name() { return 'test-inline'; } }
+    const {registry, handler} = manualHandler(new InlineQueue());
+    const parent = task('parent');
+    const child = task('child');
+    const grandchild = task('grandchild');
+    const future = {...task('future'), execute_at: new Date(Date.now() + 3600000)};
+    const due = [task('first'), task('second')];
+    const calls: string[] = [];
+    registry.register(queue, 'pk-task', {
+        durable: true, parallel: false, multiple: false,
+        async onTask(row, actions) {
+            calls.push(row.payload.entity_id);
+            if (row.payload.entity_id === 'parent') actions.addTasks([child]);
+            if (row.payload.entity_id === 'child') actions.addTasks([grandchild]);
+            actions.success(row);
+        },
+    });
+    try {
+        await store.scheduleTasks([...due, future].map(row => ({...row, queue_id: physical,
+            durable: true, revision: crypto.randomUUID(), retries: 0, attempt_count: 0})));
+        await handler.start();
+        expect(calls).toEqual([]);
+        await handler.addTasks([parent]);
+        expect(calls).toEqual(['parent', 'child', 'grandchild']);
+        await expect(handler.drainTasks({maxPasses: 1})).rejects.toThrow('exceeded 1 scheduler passes');
+        expect(calls).toHaveLength(4);
+        await handler.drainTasks();
+        expect(calls.slice(3).sort()).toEqual(['first', 'second']);
+        const rows = await store.getTasksByIds([parent.id, child.id, grandchild.id, ...due.map(t => t.id), future.id]);
+        expect(rows.filter(row => row.status === 'executed')).toHaveLength(5);
+        expect(rows.find(row => row.id?.equals(future.id))?.status).toBe('scheduled');
+    } finally { await handler.shutdown(); }
+});
+
+test('drain waits for an active immediate executor and its child completion write', async () => {
+    const {registry, handler} = manualHandler(new ImmediateQueue<ObjectId>());
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const parent = task('parent');
+    const child = task('child');
+    registry.register(queue, 'pk-task', {durable: true, multiple: false, parallel: false,
+        async onTask(row, actions) {
+            if (row.payload.entity_id === 'parent') {
+                entered.resolve();
+                await release.promise;
+                actions.addTasks([child]);
+            }
+            actions.success(row);
+        }});
+    await handler.start();
+    try {
+        const publication = handler.addTasks([parent]);
+        await entered.promise;
+        const drain = handler.drainTasks();
+        release.resolve();
+        await drain;
+        const rows = await store.getTasksByIds([parent.id, child.id]);
+        expect(rows.map(row => row.status)).toEqual(['executed', 'executed']);
+        await publication;
+    } finally {
+        release.resolve();
+        await handler.shutdown();
+    }
+});
+
+test('manual drain reports failures that immediate publication persisted before the drain', async () => {
+    const {registry, handler} = manualHandler(new ImmediateQueue<ObjectId>());
+    registry.register(queue, 'pk-task', {durable: true, retries: 0, multiple: false, parallel: false,
+        async onTask(row, actions) { actions.fail(row, 'payment rejected'); }});
+    await handler.start();
+    try {
+        const failed = task('payment');
+        await handler.addTasks([failed]);
+        const failure = await handler.drainTasks().then(() => undefined, (error: unknown) => error);
+        expect(failure).toBeInstanceOf(AggregateError);
+        if (!(failure instanceof AggregateError)) throw new Error('Missing drain failure');
+        const [outcome] = failure.errors;
+        if (!(outcome instanceof Error)) throw new Error('Missing quarantine outcome');
+        expect(outcome.message).toContain(String(failed.id));
+        expect(outcome.message).toContain('quarantined');
+        expect((await store.getTasksByIds([failed.id]))[0].status).toBe('quarantined');
+        await handler.drainTasks();
+    } finally { await handler.shutdown(); }
+});
+
+test('drain reports a failed attempt and leaves its future retry scheduled', async () => {
+    const {registry, handler} = manualHandler(new ImmediateQueue<ObjectId>());
+    let attempts = 0;
+    registry.register(queue, 'pk-task', {durable: true, retries: 1, retryDelayMs: 3600000, multiple: false, parallel: false,
+        async onTask(row, actions) {
+            attempts++;
+            actions.fail(row, 'temporary failure');
+        }});
+    await handler.start();
+    try {
+        const failed = task('retry');
+        await handler.addTasks([failed]);
+        await expect(handler.drainTasks()).rejects.toThrow('Task drain observed failures');
+        await handler.drainTasks();
+        const [row] = await store.getTasksByIds([failed.id]);
+        expect(row.status).toBe('scheduled');
+        expect(row.execute_at.getTime()).toBeGreaterThan(Date.now());
+        expect(attempts).toBe(1);
+    } finally { await handler.shutdown(); }
+});
 
 test('5000 standard events execute as one batch without lock or scheduling calls', async () => {
     const {handler, registry, store, locks} = setup();
@@ -296,14 +410,24 @@ test('lost publish and failed dispatch reset recover without charging an attempt
     }
 });
 
-test('a failed join insert resumes finalization with the same ID without rerunning the step', async () => {
-    const messageQueue = new ImmediateQueue<ObjectId>();
+test.each(['current', 'legacy'] as const)('automatic %s immediate queue recovers a failed join without rerunning the step', async version => {
+    const mq = new ImmediateQueue<ObjectId>();
+    const messageQueue: IMessageQueue<ObjectId> = version === 'current' ? mq : {
+        name: () => mq.name(),
+        setLifecycleConfig: config => mq.setLifecycleConfig(config),
+        register: queue => mq.register(queue),
+        addMessages: (queue, messages) => mq.addMessages(queue, messages),
+        consumeMessagesStream: (queue, processor, signal) => mq.consumeMessagesStream(queue, processor, signal),
+        consumeMessagesBatch: (queue, processor, limit) => mq.consumeMessagesBatch(queue, processor, limit),
+        shutdown: () => mq.shutdown(),
+    };
     const registry = new TaskQueuesManager(messageQueue);
     const handler = new TaskHandler({
         messageQueue,
         taskQueuesManager: registry,
         storage: store,
         flowBarrierProvider: new InMemoryFlowBarrierProvider(),
+        queues: {[queue]: {concurrency: 1, batchSize: 1}},
         pollIntervalMs: 60000,
     });
     let steps = 0;
@@ -339,6 +463,7 @@ test('a failed join insert resumes finalization with the same ID without rerunni
     try {
         await client.db('recovery').command({collMod: 'tasks', validator: {type: {$ne: 'lc-join-task'}}});
         await handler.addTasks([task('trigger')]);
+        expect(steps).toBe(0);
         await expect(handler.runSchedulerOnce()).rejects.toThrow(AggregateError);
         const [step] = await store.scan(physical, 'finalizing', 1);
         expect(step.type).toBe('lc-step-task');

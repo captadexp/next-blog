@@ -462,6 +462,7 @@ describe("Flow lifecycle events", () => {
         const events: string[] = [];
         const handler = new TaskHandler({
             messageQueue, taskQueuesManager: registry, storage: new InMemoryAdapter(),
+            schedulerMode: 'manual',
             flowBarrierProvider: new InMemoryFlowBarrierProvider(),
             flowLifecycleProvider: {
                 onFlowStarted() { events.push("started"); },
@@ -488,8 +489,7 @@ describe("Flow lifecycle events", () => {
         await handler.startConsumingTasks(queueName);
         try {
             await handler.addTasks([makeTask("trigger", "single-task")]);
-            await handler.runSchedulerOnce();
-            await handler.runSchedulerOnce();
+            await handler.drainTasks();
             expect(events).toEqual(["started", "completed", "join:12"]);
         } finally { await handler.shutdown(); }
     });

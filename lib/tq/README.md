@@ -44,6 +44,24 @@ Submit with `worker.addTasks(tasks)` and drain with `await worker.shutdown()`. S
 - Resource locking is optional. Supply `lockProvider` and set `lock: true` for task identity or `lock: {key, ttlMs}` for a shared resource. Lock contention does not consume attempts. Use a distributed provider across processes.
 - A finalizing task records pending children and the join identity. Recovery can finish publishing them without rerunning the parent. A conflicting child ID leaves the parent recoverable. Configure a shared barrier on every flow worker. Redis keeps unfinished barriers and terminal markers beyond the result TTL.
 
+### Deterministic execution in tests
+
+Configure the handler with `schedulerMode: 'manual'` and an `ImmediateQueue`. Register executors normally, then start the handler.
+
+```ts
+await handler.start();
+await handler.addTasks([parentTask]);
+await handler.drainTasks();
+```
+
+Manual mode skips startup and periodic scheduler passes. Use `runSchedulerOnce()` to advance one pass. Use `drainTasks()` to wait for active executions and process eligible persisted work, including children and flow joins, until a pass finds no work. The drain uses the current time on each pass and never waits for a future schedule or retry to become due.
+
+For a custom immediate adapter, set `awaitsConsumer: true` and support the `'deferred'` nested-publication option on consumer registration. With this option, the parent can finish and release its execution slot before its children run. The outermost publication waits for those children to finish.
+
+The default limit is 1,000 passes, including the final idle check. Override it with `drainTasks({maxPasses: 50})`. A chain of nested immediate publications can run entirely inside one pass or during `addTasks()`. Its separate limit defaults to 10,000 batches per outer publication. Set it with `new ImmediateQueue(100)`.
+
+In manual mode, retry, quarantine, dispatch failure and lease loss are reported through an `AggregateError` with task IDs, including outcomes observed during the preceding immediate publication. The handler also supports `InMemoryQueue('manual')` for explicitly stepped delivery.
+
 ### Operations
 
 Use `pause`, `resume`, `getQueueLag`, `getWorkerStats`, `getStalledTasks` and `getQuarantinedTasks` to inspect workers. Review side effects before calling `retryQuarantinedTask(id)` or `discardQuarantinedTask(id)`. Replay resets the attempt budget. Observe `lifecycleProvider.onReliabilityEvent` for dispatch failures, retries, lease loss, stalled work and quarantine.

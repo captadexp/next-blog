@@ -50,6 +50,7 @@ export interface TaskHandlerOptions<ID> extends TaskHandlerConfig {
     queues?: Record<string, {concurrency?: number; batchSize?: number}>;
     defaults?: Pick<IBaseExecutor<ID>, 'durable' | 'lock' | 'retries' | 'retryDelayMs'>;
     pollIntervalMs?: number;
+    schedulerMode?: 'automatic' | 'manual';
     dispatchLeaseMs?: number;
     shutdownTimeoutMs?: number;
 }
@@ -94,6 +95,8 @@ export class TaskHandler<ID> {
     private readonly databaseAdapter: ITaskStorageAdapter<ID>;
     private readonly notificationProvider?: ITaskNotificationProvider;
     private readonly scheduler: MatureTaskScheduler<ID>;
+    private drainOperation?: {done: Promise<void>; maxPasses: number};
+    private readonly drainErrors: Error[] = [];
     private closing?: Promise<void>;
     private readonly stop = new AbortController();
     private readonly queueLimits = new Map<QueueName, {concurrency?: number; batchSize?: number}>();
@@ -227,6 +230,12 @@ export class TaskHandler<ID> {
     }
 
     private event(type: Parameters<NonNullable<ITaskLifecycleProvider['onReliabilityEvent']>>[0]['type'], task: CronTask<ID>, error?: unknown) {
+        if ((this.drainOperation || (this.options.schedulerMode === 'manual' && this.canDrain)) &&
+            (type === 'quarantined' || type === 'retry' || type === 'dispatch_failed' || type === 'lease_lost')) {
+            this.drainErrors.push(new Error(`Task ${task.id} (${task.type}): ${type}`, {
+                cause: error === undefined ? task.execution_stats?.last_error : error
+            }));
+        }
         this.emitLifecycleEvent(this.lifecycleProvider?.onReliabilityEvent, {
             type, queue: task.queue_id, id: String(task.id), attempt: task.attempt_count ?? 0, error
         });
@@ -306,8 +315,8 @@ export class TaskHandler<ID> {
         }
         for (const [queue, batch] of batches) await this.messageQueue.addMessages(queue, batch);
         for (const task of scheduled) {
-            if (task.execute_at <= new Date() && !this.paused.has(task.queue_id) &&
-                !(this.messageQueue.name() === 'immediate' && this.active.get(task.queue_id)?.size)) {
+            const deferUntilIdle = this.awaitsConsumer && !this.nestedPublication && this.active.get(task.queue_id)?.size;
+            if (task.execute_at <= new Date() && !this.paused.has(task.queue_id) && !deferUntilIdle) {
                 try { await this.scheduler.dispatch(task); }
                 catch (error) { this.event('dispatch_failed', task, error); }
             }
@@ -384,8 +393,7 @@ export class TaskHandler<ID> {
         for (const task of failedTasks) await this.finish(task, false, []);
         if (standard.length) await this.emitResults(standard, []);
         if (children.length) {
-            const immediate = this.messageQueue.name() === 'immediate';
-            await this.addTasks(immediate ? children.map(child => ({...child, durable: true})) : children);
+            await this.addTasks(this.awaitsConsumer ? children.map(child => ({...child, durable: true})) : children);
         }
     }
 
@@ -689,17 +697,72 @@ export class TaskHandler<ID> {
             const work = this.consume(queue, id, tasks, deliverySignal ? AbortSignal.any([signal, deliverySignal]) : signal);
             this.inFlight.add(work);
             try { return await work; } finally { this.inFlight.delete(work); }
-        }, signal, this.limits(queue).batchSize);
+        }, signal, this.limits(queue).batchSize, this.nestedPublication);
         this.startPolling();
     }
 
     async runSchedulerOnce() {
-        await Promise.all([...this.consumers].filter(queue => !this.paused.has(queue)).map(queue =>
-            this.scheduler.runOnce(queue, Math.min(100, this.limits(queue).batchSize), this.stop.signal)));
+        await this.schedulerPass();
+    }
+
+    private async schedulerPass() {
+        const counts = await Promise.all([...this.consumers].filter(queue => !this.paused.has(queue)).map(queue =>
+            this.scheduler.runCountedPass(queue, Math.min(100, this.limits(queue).batchSize), this.stop.signal)));
+        return counts.reduce((total, count) => total + count, 0);
+    }
+
+    private get awaitsConsumer(): boolean {
+        return this.messageQueue.awaitsConsumer === undefined
+            ? this.messageQueue.name() === 'immediate' : this.messageQueue.awaitsConsumer;
+    }
+
+    private get nestedPublication(): 'deferred' | undefined {
+        return this.options.schedulerMode === 'manual' && this.messageQueue.awaitsConsumer === true ? 'deferred' : undefined;
+    }
+
+    private get canDrain(): boolean {
+        return this.messageQueue.awaitsConsumer === true ||
+            (this.messageQueue.manualDelivery === true && this.messageQueue.drainTasks !== undefined);
+    }
+
+    drainTasks({maxPasses = 1000}: {maxPasses?: number} = {}): Promise<void> {
+        if (!Number.isSafeInteger(maxPasses) || maxPasses < 1) throw new RangeError('maxPasses must be a positive integer');
+        if (!this.consumers.size || this.closing) throw new Error('A running consumer is required to drain tasks');
+        if (!this.canDrain) {
+            throw new Error('Task draining requires an immediate or manually drained queue');
+        }
+        if (this.drainOperation && this.drainOperation.maxPasses !== maxPasses) {
+            throw new Error('A task drain with a different pass limit is already running');
+        }
+        if (!this.drainOperation) {
+            const done = this.drainEligible(maxPasses).finally(() => { this.drainOperation = undefined; });
+            this.drainOperation = {done, maxPasses};
+        }
+        return this.drainOperation.done;
+    }
+
+    private async drainEligible(maxPasses: number) {
+        try {
+            for (let pass = 0; pass < maxPasses; pass++) {
+                await Promise.all([...this.inFlight]);
+                await this.messageQueue.waitForIdle?.();
+                const visited = await this.schedulerPass();
+                const delivered = this.messageQueue.manualDelivery && this.messageQueue.drainTasks
+                    ? await this.messageQueue.drainTasks({maxBatches: 1}) : 0;
+                if (!visited && !delivered && !this.inFlight.size) {
+                    if (this.drainErrors.length) throw new AggregateError(this.drainErrors.splice(0), 'Task drain observed failures');
+                    return;
+                }
+            }
+            throw new Error(`Task drain exceeded ${maxPasses} scheduler passes`);
+        } catch (error) {
+            if (this.drainErrors.length) throw new AggregateError([error, ...this.drainErrors.splice(0)], 'Task drain observed failures');
+            throw error;
+        }
     }
 
     private startPolling() {
-        if (this.matureTaskTimer || this.stop.signal.aborted) return;
+        if (this.options.schedulerMode === 'manual' || this.matureTaskTimer || this.stop.signal.aborted) return;
         this.matureTaskTimer = setInterval(() => {
             this.runSchedulerOnce().catch(error => this.logger.error('Scheduler failed', error));
         }, this.pollIntervalMs);
@@ -721,7 +784,7 @@ export class TaskHandler<ID> {
         abortSignal?.addEventListener('abort', () => void this.shutdown(), {once: true});
         try {
             await Promise.all(queues.map(queue => this.startConsumingTasks(queue)));
-            await this.runSchedulerOnce();
+            if (this.options.schedulerMode !== 'manual') await this.runSchedulerOnce();
         } catch (error) {
             await this.shutdown();
             throw error;

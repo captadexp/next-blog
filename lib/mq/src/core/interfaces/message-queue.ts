@@ -3,6 +3,10 @@ import type {BaseMessage, MessageConsumer} from "./base.js";
 import type {QueueLifecycleConfig} from "./lifecycle.js";
 
 export interface IMessageQueue<ID> {
+    readonly awaitsConsumer?: boolean;
+    readonly manualDelivery?: boolean;
+    waitForIdle?(): Promise<void>;
+    drainTasks?(options?: {maxBatches: number}): Promise<number>;
     readonly processorTimeoutMs?: number;
     /**
      * Returns the name of the queue implementation
@@ -39,7 +43,7 @@ export interface IMessageQueue<ID> {
      * // To stop: controller.abort() or queue.shutdown()
      * ```
      */
-    consumeMessagesStream(queueId: QueueName, processor: MessageConsumer<ID>, signal?: AbortSignal, batchSize?: number): Promise<void>;
+    consumeMessagesStream(queueId: QueueName, processor: MessageConsumer<ID>, signal?: AbortSignal, batchSize?: number, nestedPublication?: 'deferred'): Promise<void>;
 
     /**
      * Stops consuming messages and cleans up resources
