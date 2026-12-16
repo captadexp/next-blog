@@ -53,7 +53,7 @@
   "author": "Capt ADExp <tech@developer.toys>",
   "license": "MIT",
   "dependencies": {
-    "memoose-js": "3.0.1"
+    "memoose-js": "4.0.0"
   },
   "optionalDependencies": {
     "fast-xml-parser": "^5.3.7",

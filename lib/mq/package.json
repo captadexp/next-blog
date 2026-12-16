@@ -149,7 +149,7 @@
     "@aws-sdk/client-kinesis": "^3.994.0",
     "bson": "^7.2.0",
     "ioredis": "^5.9.3",
-    "memoose-js": "3.0.1",
+    "memoose-js": "4.0.0",
     "moment": "^2.30.1",
     "mongodb": "^7.1.0"
   },

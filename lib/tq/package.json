@@ -128,6 +128,6 @@
     "access": "public"
   },
   "peerDependencies": {
-    "memoose-js": "3.0.1"
+    "memoose-js": "4.0.0"
   }
 }

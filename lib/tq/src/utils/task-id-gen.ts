@@ -1,7 +1,7 @@
 import {CronTask} from "../adapters";
-import {CacheKeyGenerator} from "memoose-js";
+import {LegacyCacheKeyGenerator} from "memoose-js";
 
-const taskIdCacheKeyGen = new CacheKeyGenerator("task-id-gen", false);
+const taskIdCacheKeyGen = new LegacyCacheKeyGenerator("task-id-gen", false);
 
 export function tId<T>(task: CronTask<T>) {
     if (task.id) return task.id.toString();

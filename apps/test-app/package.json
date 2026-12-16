@@ -14,7 +14,7 @@
     "@supergrowthai/next-blog": "workspace:*",
     "@supergrowthai/next-blog-ui": "workspace:*",
     "@supergrowthai/tq": "workspace:*",
-    "memoose-js": "3.0.1",
+    "memoose-js": "4.0.0",
     "mongodb": "^7.1.0",
     "next": "^16.1.6",
     "react": "^19.2.4",
