@@ -1,6 +1,6 @@
 {
   "name": "@supergrowthai/mq",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Message queue library with multiple provider backends (Kinesis, MongoDB, Memory, Immediate)",
   "repository": "git+https://github.com/captadexp/next-blog.git",
   "homepage": "https://github.com/captadexp/next-blog/tree/main#readme",
