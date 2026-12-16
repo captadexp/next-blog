@@ -1,5 +1,6 @@
 {
   "name": "@supergrowthai/oneapi",
+  "repository": "git+https://github.com/captadexp/next-blog.git",
   "version": "2.0.13",
   "publishConfig": {
     "access": "public"

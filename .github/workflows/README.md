@@ -1,39 +1,13 @@
-# CI/CD Pipeline for next-blog
+# Publishing to npm
 
-This CI/CD pipeline automatically handles versioning and publishing of the npm packages.
+Run **Publish to NPM** manually in GitHub Actions. The workflow builds and typechecks the selected workspaces before publishing.
 
-## How it works
+| Target | Packages under `@supergrowthai` |
+| --- | --- |
+| `lib` | `oneapi`, `mq`, `tq` |
+| `packages` | `next-blog-types`, `next-blog-ui`, `next-blog` |
+| `both` | All six packages |
 
-The `npm-publish.yml` workflow will:
+`canary` publishes a real prerelease tagged with the short commit SHA under the `canary` dist-tag. Repeating the same commit can cause version conflicts. The `beta` and `latest` runs increment the prerelease or patch version respectively and push the version changes back to the selected branch.
 
-1. Run automatically when:
-    - Changes are pushed to the `main` branch
-    - The workflow is manually triggered
-
-2. For each package (ui, dashboard, core), it will:
-    - Run typechecks for code quality
-    - Build the package
-    - Increment the patch version (e.g., 1.0.0 → 1.0.1)
-    - Publish to npm (requires NPM_TOKEN)
-
-## Triggering specific package updates
-
-You can control which packages get version bumped and published by using specific prefixes in your commit messages:
-
-- `ui:` - Triggers update for the UI package
-- `dashboard:` - Triggers update for the Dashboard package
-- `core:` - Triggers update for the Core package
-
-For example:
-
-```
-git commit -m "ui: fix button styling"
-```
-
-## Manual trigger
-
-You can manually trigger the workflow from the GitHub Actions tab to publish all packages.
-
-## Required secrets
-
-- `NPM_TOKEN`: An npm access token with publish permissions
+Configure two [npm trusted publishers](https://docs.npmjs.com/trusted-publishers/) for each package. For both, select GitHub Actions, repository `captadexp/next-blog`, workflow `npm-publish.yml`, and allow publishing. Use `Preview` for canary and beta releases and `Production` for latest. Bun packs the workspaces and npm publishes the tarballs using GitHub OIDC.

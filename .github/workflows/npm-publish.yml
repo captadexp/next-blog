@@ -25,9 +25,10 @@ on:
 jobs:
   build-and-publish:
     runs-on: ubuntu-latest
-    environment: preview
+    environment: ${{ inputs.release_type == 'latest' && 'Production' || 'Preview' }}
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,8 +42,7 @@ jobs:
       - name: Setup Node.js (for npm registry)
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
-          registry-url: 'https://registry.npmjs.org'
+          node-version: '24'
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -74,38 +74,26 @@ jobs:
       - name: Version and publish types
         if: inputs.publish_target == 'packages' || inputs.publish_target == 'both'
         run: ./.github/scripts/publish-package.sh packages/types "${{ inputs.release_type }}"
-        env:
-          NPM_CONFIG_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Version and publish OneAPI
         if: inputs.publish_target == 'lib' || inputs.publish_target == 'both'
         run: ./.github/scripts/publish-package.sh lib/oneapi "${{ inputs.release_type }}"
-        env:
-          NPM_CONFIG_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Version and publish UI
         if: inputs.publish_target == 'packages' || inputs.publish_target == 'both'
         run: ./.github/scripts/publish-package.sh packages/ui "${{ inputs.release_type }}"
-        env:
-          NPM_CONFIG_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Version and publish Core
         if: inputs.publish_target == 'packages' || inputs.publish_target == 'both'
         run: ./.github/scripts/publish-package.sh packages/core "${{ inputs.release_type }}"
-        env:
-          NPM_CONFIG_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Version and publish MQ
         if: inputs.publish_target == 'lib' || inputs.publish_target == 'both'
         run: ./.github/scripts/publish-package.sh lib/mq "${{ inputs.release_type }}"
-        env:
-          NPM_CONFIG_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Version and publish TQ
         if: inputs.publish_target == 'lib' || inputs.publish_target == 'both'
         run: ./.github/scripts/publish-package.sh lib/tq "${{ inputs.release_type }}"
-        env:
-          NPM_CONFIG_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Commit and push version changes
         if: inputs.release_type == 'latest' || inputs.release_type == 'beta'
