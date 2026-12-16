@@ -59,8 +59,8 @@
   "author": "Capt ADExp <tech@developer.toys>",
   "license": "MIT",
   "dependencies": {
-    "memoose-js": "4.0.0",
-    "@supergrowthai/next-blog-types": "workspace:*",
+    "memoose-js": "^4.0.0",
+    "@supergrowthai/next-blog-types": "workspace:^",
     "htmlparser2": "^10.1.0",
     "domhandler": "^5.0.3",
     "dom-serializer": "^2.0.0"

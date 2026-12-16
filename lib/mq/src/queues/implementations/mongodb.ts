@@ -8,8 +8,7 @@ import type {
 } from "../../core";
 import {getEnvironmentQueueName, QueueName} from "../../core";
 import {Logger, LogLevel} from "@supergrowthai/utils";
-import {ObjectId} from "bson";
-import {Collection} from "mongodb";
+import {type Collection, ObjectId} from "mongodb";
 
 const logger = new Logger('MongoDBQueue', LogLevel.INFO);
 

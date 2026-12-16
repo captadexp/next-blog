@@ -107,10 +107,8 @@
   "author": "Capt ADExp <tech@developer.toys>",
   "license": "MIT",
   "dependencies": {
-    "@supergrowthai/mq": "workspace:*",
     "lodash": "^4.17.23",
-    "moment": "^2.30.1",
-    "mongodb": "^7.1.0"
+    "moment": "^2.30.1"
   },
   "devDependencies": {
     "@prisma/client": "^7.4.1",
@@ -128,6 +126,8 @@
     "access": "public"
   },
   "peerDependencies": {
-    "memoose-js": "4.0.0"
+    "@supergrowthai/mq": "workspace:^",
+    "memoose-js": "^4.0.0",
+    "mongodb": "^7.1.0"
   }
 }

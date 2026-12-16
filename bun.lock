@@ -33,7 +33,6 @@
       },
       "devDependencies": {
         "@types/bun": "^1.3.9",
-        "@types/mongodb": "^4.0.7",
         "@types/node": "^25.3.0",
         "@types/react": "^19.2.14",
         "@types/react-dom": "^19.2.3",
@@ -43,12 +42,9 @@
       "name": "@supergrowthai/mq",
       "version": "2.0.1",
       "dependencies": {
-        "@aws-sdk/client-kinesis": "^3.994.0",
         "bson": "^7.2.0",
-        "ioredis": "^5.9.3",
-        "memoose-js": "4.0.0",
+        "memoose-js": "^4.0.0",
         "moment": "^2.30.1",
-        "mongodb": "^7.1.0",
       },
       "devDependencies": {
         "@prisma/client": "^7.4.1",
@@ -59,6 +55,11 @@
         "typescript": "^5.9.2",
         "vite": "^7.3.1",
         "vite-plugin-dts": "^4.5.4",
+      },
+      "peerDependencies": {
+        "@aws-sdk/client-kinesis": "^3.994.0",
+        "ioredis": "^5.9.3",
+        "mongodb": "^7.1.0",
       },
     },
     "lib/oneapi": {
@@ -86,7 +87,7 @@
         "better-auth": "^1.4.0",
         "express": ">=5.0.0",
         "hono": ">=4.0.0",
-        "next": "16.0.7",
+        "next": "^16.0.7",
       },
       "optionalPeers": [
         "better-auth",
@@ -99,10 +100,8 @@
       "name": "@supergrowthai/tq",
       "version": "2.0.1",
       "dependencies": {
-        "@supergrowthai/mq": "workspace:*",
         "lodash": "^4.17.23",
         "moment": "^2.30.1",
-        "mongodb": "^7.1.0",
       },
       "devDependencies": {
         "@prisma/client": "^7.4.1",
@@ -117,14 +116,16 @@
         "vite-plugin-dts": "^4.5.4",
       },
       "peerDependencies": {
-        "memoose-js": "4.0.0",
+        "@supergrowthai/mq": "workspace:^",
+        "memoose-js": "^4.0.0",
+        "mongodb": "^7.1.0",
       },
     },
     "packages/core": {
       "name": "@supergrowthai/next-blog",
       "version": "3.0.10",
       "dependencies": {
-        "memoose-js": "4.0.0",
+        "memoose-js": "^4.0.0",
       },
       "devDependencies": {
         "@supergrowthai/next-blog-dashboard": "workspace:*",
@@ -133,9 +134,9 @@
         "@supergrowthai/utils": "workspace:*",
         "@tailwindcss/vite": "^4.2.0",
         "@types/bun": "^1.3.9",
-        "@types/mongodb": "^4.0.7",
         "@types/node": "^25.3.0",
         "@types/uuid": "^11.0.0",
+        "mongodb": "^7.1.0",
         "mongodb-memory-server": "^11.0.1",
         "next": "^16.1.6",
         "publint": "^0.3.17",
@@ -147,14 +148,15 @@
         "@aws-sdk/lib-storage": "^3.994.0",
         "@xmldom/xmldom": "^0.8.11",
         "fast-xml-parser": "^5.3.7",
-        "mongodb": "^7.1.0",
         "sift": "^17.1.3",
         "uuid": "^13.0.0",
       },
       "peerDependencies": {
+        "mongodb": "^7.1.0",
         "next": ">=15.0.0",
       },
       "optionalPeers": [
+        "mongodb",
         "next",
       ],
     },
@@ -208,9 +210,9 @@
         "create-next-blog-plugin": "./bin/create.ts",
       },
       "dependencies": {
-        "@supergrowthai/jsx-runtime": "workspace:*",
-        "@supergrowthai/next-blog-types": "workspace:*",
-        "@supergrowthai/utils": "workspace:*",
+        "@supergrowthai/jsx-runtime": "workspace:^",
+        "@supergrowthai/next-blog-types": "workspace:^",
+        "@supergrowthai/utils": "workspace:^",
         "@vitejs/plugin-react": "^5.1.4",
         "chalk": "^5.3.0",
         "commander": "^14.0.3",
@@ -242,11 +244,13 @@
       "version": "1.0.10",
       "devDependencies": {
         "@types/node": "^25.3.0",
-        "memoose-js": "4.0.0",
         "publint": "^0.3.17",
         "typescript": "^5.9.2",
         "vite": "^7.3.1",
         "vite-plugin-dts": "^4.5.4",
+      },
+      "peerDependencies": {
+        "memoose-js": "^4.0.0",
       },
     },
     "packages/ui": {
@@ -266,8 +270,8 @@
         "vite-plugin-lib-inject-css": "^2.2.2",
       },
       "peerDependencies": {
-        "@supergrowthai/next-blog": "workspace:*",
-        "@supergrowthai/next-blog-types": "workspace:*",
+        "@supergrowthai/next-blog": "workspace:^",
+        "@supergrowthai/next-blog-types": "workspace:^",
         "react": "^19.2.4",
         "react-dom": "^19.2.4",
       },
@@ -276,11 +280,11 @@
       "name": "@supergrowthai/utils",
       "version": "1.0.1",
       "dependencies": {
-        "@supergrowthai/next-blog-types": "workspace:*",
+        "@supergrowthai/next-blog-types": "workspace:^",
         "dom-serializer": "^2.0.0",
         "domhandler": "^5.0.3",
         "htmlparser2": "^10.1.0",
-        "memoose-js": "4.0.0",
+        "memoose-js": "^4.0.0",
       },
       "devDependencies": {
         "@editorjs/editorjs": "^2.31.3",
@@ -1060,8 +1064,6 @@
     "@types/http-errors": ["@types/http-errors@2.0.5", "", {}, "sha512-r8Tayk8HJnX0FztbZN7oVqGccWgw98T/0neJphO91KkmOzug1KkofZURD4UaD5uH8AqcFLfdPErnBod0u71/qg=="],
 
     "@types/methods": ["@types/methods@1.1.4", "", {}, "sha512-ymXWVrDiCxTBE3+RIrrP533E70eA+9qu7zdWoHuOmGujkYtzf4HQF96b8nwHLqhuf4ykX61IGRIB38CC6/sImQ=="],
-
-    "@types/mongodb": ["@types/mongodb@4.0.7", "", { "dependencies": { "mongodb": "*" } }, "sha512-lPUYPpzA43baXqnd36cZ9xxorprybxXDzteVKCPAdp14ppHtFJHnXYvNpmBvtMUTb5fKXVv6sVbzo1LHkWhJlw=="],
 
     "@types/node": ["@types/node@25.3.0", "", { "dependencies": { "undici-types": "~7.18.0" } }, "sha512-4K3bqJpXpqfg2XKGK9bpDTc6xO/xoUP/RBWS7AtRMug6zZFaRekiLzjVtAoZMquxoAbzBvy5nxQ7veS5eYzf8A=="],
 
@@ -1909,8 +1911,6 @@
 
     "@types/express-serve-static-core/@types/node": ["@types/node@24.9.2", "", { "dependencies": { "undici-types": "~7.16.0" } }, "sha512-uWN8YqxXxqFMX2RqGOrumsKeti4LlmIMIyV0lgut4jx7KQBcBiW6vkDtIBvHnHIquwNfJhk8v2OtmO8zXWHfPA=="],
 
-    "@types/mongodb/mongodb": ["mongodb@6.20.0", "", { "dependencies": { "@mongodb-js/saslprep": "^1.3.0", "bson": "^6.10.4", "mongodb-connection-string-url": "^3.0.2" }, "peerDependencies": { "@aws-sdk/credential-providers": "^3.188.0", "@mongodb-js/zstd": "^1.1.0 || ^2.0.0", "gcp-metadata": "^5.2.0", "kerberos": "^2.0.1", "mongodb-client-encryption": ">=6.0.0 <7", "snappy": "^7.3.2", "socks": "^2.7.1" }, "optionalPeers": ["@aws-sdk/credential-providers", "@mongodb-js/zstd", "gcp-metadata", "kerberos", "mongodb-client-encryption", "snappy", "socks"] }, "sha512-Tl6MEIU3K4Rq3TSHd+sZQqRBoGlFsOgNrH5ltAcFBV62Re3Fd+FcaVf8uSEQFOJ51SDowDVttBTONMfoYWrWlQ=="],
-
     "@types/send/@types/node": ["@types/node@24.9.2", "", { "dependencies": { "undici-types": "~7.16.0" } }, "sha512-uWN8YqxXxqFMX2RqGOrumsKeti4LlmIMIyV0lgut4jx7KQBcBiW6vkDtIBvHnHIquwNfJhk8v2OtmO8zXWHfPA=="],
 
     "@types/serve-static/@types/node": ["@types/node@24.10.1", "", { "dependencies": { "undici-types": "~7.16.0" } }, "sha512-GNWcUTRBgIRJD5zj+Tq0fKOJ5XZajIiBroOF0yvj2bSU1WvNdYS/dn9UxwsujGW4JX06dnHyjV2y9rRaybH0iQ=="],
@@ -2007,10 +2007,6 @@
 
     "@types/express-serve-static-core/@types/node/undici-types": ["undici-types@7.16.0", "", {}, "sha512-Zz+aZWSj8LE6zoxD+xrjh4VfkIG8Ya6LvYkZqtUQGJPZjYl53ypCaUwWqo7eI0x66KBGeRo+mlBEkMSeSZ38Nw=="],
 
-    "@types/mongodb/mongodb/bson": ["bson@6.10.4", "", {}, "sha512-WIsKqkSC0ABoBJuT1LEX+2HEvNmNKKgnTAyd0fL8qzK4SH2i9NXg+t08YtdZp/V9IZ33cxe3iV4yM0qg8lMQng=="],
-
-    "@types/mongodb/mongodb/mongodb-connection-string-url": ["mongodb-connection-string-url@3.0.2", "", { "dependencies": { "@types/whatwg-url": "^11.0.2", "whatwg-url": "^14.1.0 || ^13.0.0" } }, "sha512-rMO7CGo/9BFwyZABcKAWL8UJwH/Kc2x0g72uhDWzG48URRax5TCIcJ7Rc3RZqffZzO/Gwff/jyKwCU9TN8gehA=="],
-
     "@types/send/@types/node/undici-types": ["undici-types@7.16.0", "", {}, "sha512-Zz+aZWSj8LE6zoxD+xrjh4VfkIG8Ya6LvYkZqtUQGJPZjYl53ypCaUwWqo7eI0x66KBGeRo+mlBEkMSeSZ38Nw=="],
 
     "@types/serve-static/@types/node/undici-types": ["undici-types@7.16.0", "", {}, "sha512-Zz+aZWSj8LE6zoxD+xrjh4VfkIG8Ya6LvYkZqtUQGJPZjYl53ypCaUwWqo7eI0x66KBGeRo+mlBEkMSeSZ38Nw=="],
@@ -2093,16 +2089,8 @@
 
     "@aws-crypto/util/@smithy/util-utf8/@smithy/util-buffer-from/@smithy/is-array-buffer": ["@smithy/is-array-buffer@2.2.0", "", { "dependencies": { "tslib": "^2.6.2" } }, "sha512-GGP3O9QFD24uGeAXYUjwSTXARoqpZykHadOmA8G5vfJPK0/DC67qa//0qvqrJzL1xc8WQWX7/yc7fwudjPHPhA=="],
 
-    "@types/mongodb/mongodb/mongodb-connection-string-url/@types/whatwg-url": ["@types/whatwg-url@11.0.5", "", { "dependencies": { "@types/webidl-conversions": "*" } }, "sha512-coYR071JRaHa+xoEvvYqvnIHaVqaYrLPbsufM9BF63HkwI5Lgmy2QR8Q5K/lYDYo5AK82wOvSOS0UsLTpTG7uQ=="],
-
-    "@types/mongodb/mongodb/mongodb-connection-string-url/whatwg-url": ["whatwg-url@14.2.0", "", { "dependencies": { "tr46": "^5.1.0", "webidl-conversions": "^7.0.0" } }, "sha512-De72GdQZzNTUBBChsXueQUnPKDkg/5A5zp7pFDuQAj5UFoENpiACU0wlCvzpAGnTkj++ihpKwKyYewn/XNUbKw=="],
-
     "@vue/language-core/minimatch/brace-expansion/balanced-match": ["balanced-match@1.0.2", "", {}, "sha512-3oSeUO0TMV67hN1AmbXsK4yaqU7tjiHlbxRDZOpH0KW9+CeX4bRAaX0Anxt0tx2MrpRpWwQaPwIlISEJhYU5Pw=="],
 
     "superagent/form-data/mime-types/mime-db": ["mime-db@1.52.0", "", {}, "sha512-sPU4uV7dYlvtWJxwwxHD0PuihVNiE7TyAbQ5SWxDCB9mUYvOgroQOwYQQOKPJ8CIbE+1ETVlOoK1UC2nU3gYvg=="],
-
-    "@types/mongodb/mongodb/mongodb-connection-string-url/whatwg-url/tr46": ["tr46@5.1.1", "", { "dependencies": { "punycode": "^2.3.1" } }, "sha512-hdF5ZgjTqgAntKkklYw0R03MG2x/bSzTtkxmIRw/sTNV8YXsCJ1tfLAX23lhxhHJlEf3CRCOCGGWw3vI3GaSPw=="],
-
-    "@types/mongodb/mongodb/mongodb-connection-string-url/whatwg-url/webidl-conversions": ["webidl-conversions@7.0.0", "", {}, "sha512-VwddBukDzu71offAQR975unBIGqfKZpM+8ZX6ySk8nYhVoo5CYaZyzt3YBvYtRtO+aoGlqxPg/B87NGVZ/fu6g=="],
   }
 }
