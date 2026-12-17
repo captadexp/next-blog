@@ -1,4 +1,5 @@
 import {CronTask} from "../../adapters";
+import type {TerminalFailure} from '../base/interfaces';
 
 const MAX_RETRY_DELAY_MS = 5 * 60 * 1000; // 5 minutes
 
@@ -18,8 +19,10 @@ export function retryPolicy<ID>(task: CronTask<ID>, executor?: {retries?: number
 
 export function computeRetryDecision<ID>(
     task: CronTask<ID>,
-    maxRetries: number
+    maxRetries: number,
+    disposition?: TerminalFailure['disposition']
 ): RetryDecision<ID> {
+    if (disposition !== undefined) return {action: 'fail'};
     const {retry_count = 0} = {...task.execution_stats};
     const retryCount = task.attempt_id && task.attempt_count ? task.attempt_count - 1 : retry_count;
     if (typeof retryCount !== 'number' || !Number.isSafeInteger(retryCount) || retryCount < 0) {

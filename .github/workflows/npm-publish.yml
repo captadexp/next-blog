@@ -20,6 +20,7 @@ on:
         options:
           - packages
           - lib
+          - tq
           - both
       queue_version_bump:
         description: 'Stable MQ and TQ version increment'
@@ -59,7 +60,7 @@ jobs:
         run: bun run build:packages
 
       - name: Build lib
-        if: inputs.publish_target == 'lib' || inputs.publish_target == 'both'
+        if: inputs.publish_target == 'lib' || inputs.publish_target == 'both' || inputs.publish_target == 'tq'
         run: bun run build:lib
 
       - name: Build plugins
@@ -71,7 +72,7 @@ jobs:
         run: bun run typecheck:packages
 
       - name: Run typecheck (lib)
-        if: inputs.publish_target == 'lib' || inputs.publish_target == 'both'
+        if: inputs.publish_target == 'lib' || inputs.publish_target == 'both' || inputs.publish_target == 'tq'
         run: bun run typecheck:lib
 
       - name: Run typecheck (plugins)
@@ -99,7 +100,7 @@ jobs:
         run: ./.github/scripts/publish-package.sh lib/mq "${{ inputs.release_type }}" "${{ inputs.queue_version_bump }}"
 
       - name: Version and publish TQ
-        if: inputs.publish_target == 'lib' || inputs.publish_target == 'both'
+        if: inputs.publish_target == 'lib' || inputs.publish_target == 'both' || inputs.publish_target == 'tq'
         run: ./.github/scripts/publish-package.sh lib/tq "${{ inputs.release_type }}" "${{ inputs.queue_version_bump }}"
 
       - name: Commit and push version changes

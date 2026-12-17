@@ -4,6 +4,7 @@ import {BaseMessage} from "@supergrowthai/mq";
  * Extended task structure for cron tasks with additional fields
  */
 export type CronTask<ID = any> = BaseMessage<ID> & {
+    metadata?: BaseMessage<ID>['metadata'] & {discard_on_finalize?: true}
     origin_id?: string
     revision?: string
     worker_id?: string

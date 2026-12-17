@@ -27,10 +27,13 @@ export interface IBaseExecutor<ID> {
     getPartitionKey?: (task: CronTask<ID>) => string;
 }
 
+export type TerminalFailure = {disposition: 'quarantine' | 'discard'; reason: Error | string};
+export type TaskFailure = Error | string | TerminalFailure;
+
 export type ExecutorActions<ID = any> = {
     readonly signal?: AbortSignal;
     addTasks(task: CronTask<ID>[]): void;
-    fail(task: CronTask<ID>, error?: Error | string, meta?: Record<string, unknown>): void;
+    fail(task: CronTask<ID>, error?: TaskFailure, meta?: Record<string, unknown>): void;
     success(task: CronTask<ID>, result?: unknown): void;
     /** Fan-out/fan-in flow orchestration (RFC-002) */
     startFlow(input: StartFlowInput): string;
@@ -41,7 +44,7 @@ export type ExecutorActions<ID = any> = {
 export interface IMultiTaskExecutor<ID = any, T extends MessageType = MessageType> extends IBaseExecutor<ID> {
     multiple: true;
 
-    onTasks(tasks: T extends MessageType ? TypedCronTask<ID, T>[] : CronTask<ID>[], action: ExecutorActions<ID> & {successAll(): void; failAll(error?: Error | string): void}): Promise<void>
+    onTasks(tasks: T extends MessageType ? TypedCronTask<ID, T>[] : CronTask<ID>[], action: ExecutorActions<ID> & {successAll(): void; failAll(error?: TaskFailure): void}): Promise<void>
 }
 
 export interface ISingleTaskExecutor<ID = any, T extends MessageType = MessageType> extends IBaseExecutor<ID> {

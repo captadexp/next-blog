@@ -190,6 +190,94 @@ test('drain reports a failed attempt and leaves its future retry scheduled', asy
     } finally { await handler.shutdown(); }
 });
 
+test('one event batch persists discard, quarantine and scheduled retry independently', async () => {
+    const mq = new ImmediateQueue<ObjectId>();
+    const registry = new TaskQueuesManager(mq);
+    const handler = new TaskHandler({messageQueue: mq, taskQueuesManager: registry, storage: store, schedulerMode: 'manual'});
+    const events = [task('discard'), task('quarantine'), task('retry')];
+    const batches: number[] = [];
+    registry.register(queue, 'pk-task', {multiple: true, retries: 3, retryDelayMs: 60000,
+        async onTasks(rows, actions) {
+            batches.push(rows.length);
+            for (const row of rows) {
+                const choice = row.payload.entity_id;
+                if (choice === 'discard' || choice === 'quarantine') {
+                    actions.fail(row, {disposition: choice, reason: 'invalid event'});
+                } else actions.fail(row, 'temporary failure');
+            }
+        }});
+    await handler.start();
+    try {
+        await handler.addTasks(events);
+        await expect(handler.drainTasks()).rejects.toThrow('Task drain observed failures');
+        const rows = await store.getTasksByIds(events.map(row => row.id));
+        for (const [index, status] of (['discarded', 'quarantined', 'scheduled'] as const).entries()) {
+            const row = rows.find(item => item.id?.equals(events[index].id));
+            expect(row?.status).toBe(status);
+            expect(row?.execution_stats?.last_error).toBe(index === 2 ? 'temporary failure' : 'invalid event');
+        }
+        expect(batches).toEqual([3]);
+        expect((await handler.getQuarantinedTasks(queue)).map(row => String(row.id))).toEqual([String(events[1].id)]);
+        expect(await handler.retryQuarantinedTask(events[0].id)).toBe(false);
+    } finally { await handler.shutdown(); }
+});
+
+test('a durable explicit discard survives interrupted finalization and runs the executor once', async () => {
+    const {handler, registry} = manualHandler(new ImmediateQueue<ObjectId>());
+    const event = task('obsolete');
+    let attempts = 0;
+    registry.register(queue, 'pk-task', {multiple: false, parallel: false, durable: true, retries: 3,
+        async onTask(row, actions) {
+            attempts++;
+            actions.fail(row, {disposition: 'discard', reason: new Error('obsolete')});
+        }});
+    await handler.start();
+    try {
+        await client.db('recovery').command({collMod: 'tasks', validator: {status: {$ne: 'discarded'}}});
+        await handler.addTasks([event]);
+        await expect(handler.drainTasks()).rejects.toThrow('Task drain observed failures');
+        const [interrupted] = await store.getTasksByIds([event.id]);
+        expect(interrupted.status).toBe('finalizing');
+        await client.db('recovery').command({collMod: 'tasks', validator: {}});
+        expect(await store.transition(interrupted, {lease_until: new Date(0)})).toBe(true);
+        await handler.drainTasks();
+        const [done] = await store.getTasksByIds([event.id]);
+        expect(done).toMatchObject({status: 'discarded', attempt_count: 1, execution_stats: {last_error: 'obsolete'}});
+        expect(attempts).toBe(1);
+    } finally {
+        await client.db('recovery').command({collMod: 'tasks', validator: {}});
+        await handler.shutdown();
+    }
+});
+
+test('a discarded flow step reaches the join as a terminal failure', async () => {
+    const mq = new ImmediateQueue<ObjectId>();
+    const registry = new TaskQueuesManager(mq);
+    const handler = new TaskHandler({messageQueue: mq, taskQueuesManager: registry, storage: store,
+        schedulerMode: 'manual', flowBarrierProvider: new InMemoryFlowBarrierProvider()});
+    const joins: unknown[] = [];
+    registry.register(queue, 'pk-task', {multiple: false, parallel: false, async onTask(row, actions) {
+        actions.startFlow({steps: [{type: 'lc-step-task', queue_id: queue, payload: {data: 'step'}}],
+            config: {join: {type: 'lc-join-task', queue_id: queue}}});
+        actions.success(row);
+    }});
+    registry.register(queue, 'lc-step-task', {multiple: true, retries: 5, async onTasks(_, actions) {
+        actions.failAll({disposition: 'discard', reason: 'obsolete step'});
+    }});
+    registry.register(queue, 'lc-join-task', {multiple: false, parallel: false, async onTask(row, actions) {
+        joins.push(row.payload);
+        actions.success(row);
+    }});
+    await handler.start();
+    try {
+        await handler.addTasks([task('flow')]);
+        await handler.drainTasks();
+        expect(joins).toMatchObject([{flow_results: {steps: [{step_index: 0, status: 'fail', error: 'obsolete step'}]}}]);
+        const [step] = await store.scan(physical, 'discarded', 1);
+        expect(step).toMatchObject({type: 'lc-step-task', attempt_count: 1});
+    } finally { await handler.shutdown(); }
+});
+
 test('5000 standard events execute as one batch without lock or scheduling calls', async () => {
     const {handler, registry, store, locks} = setup();
     const acquire = spyOn(locks, 'acquire');

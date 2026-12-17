@@ -4,6 +4,7 @@ import {Actions} from "../Actions.js";
 import {IMessageQueue, QueueName} from "@supergrowthai/mq";
 import {executionKey, tId} from "../../utils/task-id-gen.js";
 import {CronTask} from "../../adapters";
+import type {FailedTask} from '../task-processor-types';
 import {TaskQueuesManager} from "../TaskQueuesManager.js";
 import {computeRetryDecision, retryPolicy} from "./retry-utils.js";
 import type {IEntityProjectionProvider, EntityProjectionConfig, EntityTaskProjection} from "../entity/IEntityProjectionProvider.js";
@@ -119,7 +120,7 @@ export class AsyncActions<ID = any> {
                 for (const failedTask of results.failedTasks) {
                     const executor = this.taskQueue.getExecutor(failedTask.queue_id, failedTask.type);
                     const maxRetries = retryPolicy(failedTask, executor).retries;
-                    const decision = computeRetryDecision(failedTask, maxRetries);
+                    const decision = computeRetryDecision(failedTask, maxRetries, failedTask.disposition);
                     // Only include final failures (no more retries)
                     if (decision.action !== 'retry') {
                         finalFailedTasks.push(failedTask);
@@ -154,10 +155,10 @@ export class AsyncActions<ID = any> {
     /**
      * Process a failed task through the retry pipeline
      */
-    private async processFailedTaskWithRetry(failedTask: CronTask<ID>): Promise<void> {
+    private async processFailedTaskWithRetry({disposition, ...failedTask}: FailedTask<ID>): Promise<void> {
         const executor = this.taskQueue.getExecutor(failedTask.queue_id, failedTask.type);
         const maxRetries = retryPolicy(failedTask, executor).retries;
-        const decision = computeRetryDecision(failedTask, maxRetries);
+        const decision = computeRetryDecision(failedTask, maxRetries, disposition);
         const willRetry = decision.action === 'retry';
 
         if (willRetry) {
@@ -165,7 +166,7 @@ export class AsyncActions<ID = any> {
             await this.taskStore.updateTasksForRetry([decision.retryTask]);
         } else {
             logger.info(`[AsyncActions] Async task ${this.taskId} exhausted retries, marking as failed`);
-            await this.taskStore.markTasksAsFailed([failedTask]);
+            await this.taskStore.markTasksAsFailed([failedTask], disposition);
 
             // RFC-003: Emit 'failed' entity projection for final-failed async tasks
             const errorMsg = failedTask.execution_stats?.last_error as string || 'Task failed';

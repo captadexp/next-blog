@@ -3,7 +3,7 @@ import {executionKey} from '../utils/task-id-gen';
 import {MatureTaskScheduler} from './MatureTaskScheduler';
 import {computeRetryDecision, retryPolicy} from './async/retry-utils';
 import type {ITaskLockProvider, TaskLease} from './locks';
-import type {IBaseExecutor} from './base/interfaces';
+import type {IBaseExecutor, TerminalFailure} from './base/interfaces';
 import {TaskStore} from "./TaskStore.js";
 import {Logger, LogLevel} from "@supergrowthai/utils"
 import {TaskRunner} from "./TaskRunner.js";
@@ -296,6 +296,10 @@ export class TaskHandler<ID> {
             delete next.lease_until;
             delete next.deadline;
             delete next.quarantined_at;
+            if (next.metadata?.discard_on_finalize) {
+                next.metadata = {...next.metadata};
+                delete next.metadata.discard_on_finalize;
+            }
             delete next.pending_children;
             delete next.join_id;
             prepared.push(next);
@@ -331,8 +335,9 @@ export class TaskHandler<ID> {
         const owned = {...row, revision: crypto.randomUUID(), lease_until: new Date(Date.now() + this.dispatchLeaseMs),
             ...(row.metadata?.flow_meta ? {join_id: row.join_id ?? this.databaseAdapter.generateId()} : {})};
         if (!await this.databaseAdapter.transition(row, {revision: owned.revision, lease_until: owned.lease_until, ...(owned.join_id != null ? {join_id: owned.join_id} : {})}, 'expired')) return;
-        const failed = !!row.quarantined_at;
-        const terminal = {...owned, status: failed ? 'quarantined' as const : 'executed' as const};
+        const status = row.quarantined_at ? 'quarantined' : row.metadata?.discard_on_finalize ? 'discarded' : 'executed';
+        const failed = status !== 'executed';
+        const terminal: CronTask<ID> = {...owned, status};
         await this.emitResults(failed ? [] : [terminal], failed ? [terminal] : []);
         if (row.pending_children?.length) {
             if (!row.attempt_id) throw new Error('Missing child submission lineage');
@@ -342,12 +347,12 @@ export class TaskHandler<ID> {
         }
         if (await this.databaseAdapter.transition(owned, {
             status: terminal.status, revision: crypto.randomUUID(), pending_children: []
-        }, 'live') && failed) this.event('quarantined', row);
+        }, 'live') && status === 'quarantined') this.event('quarantined', row);
     }
 
-    private async finish(task: CronTask<ID>, success: boolean, children: CronTask<ID>[]) {
+    private async finish(task: CronTask<ID>, success: boolean, children: CronTask<ID>[], disposition?: TerminalFailure['disposition']) {
         const policy = retryPolicy(task, this.policy(task));
-        const decision = success ? undefined : computeRetryDecision({...task, ...policy}, policy.retries);
+        const decision = success ? undefined : computeRetryDecision({...task, ...policy}, policy.retries, disposition);
         const retry = decision?.retryTask;
         const now = new Date();
         const patch: Partial<CronTask<ID>> = {
@@ -356,7 +361,8 @@ export class TaskHandler<ID> {
             execution_stats: retry?.execution_stats ?? task.execution_stats,
             execution_result: task.execution_result,
             execute_at: retry?.execute_at ?? now, lease_until: now,
-            ...(success || retry ? {} : {quarantined_at: now}),
+            ...(disposition === 'discard' ? {metadata: {...task.metadata, discard_on_finalize: true as const}}
+                : success || retry ? {} : {quarantined_at: now}),
             pending_children: children.map(child => ({...child, id: child.id ?? this.databaseAdapter.generateId()}))
         };
         const row = Object.assign({}, task, patch);
@@ -390,7 +396,7 @@ export class TaskHandler<ID> {
                 children = [];
             } else standard.push(task);
         }
-        for (const task of failedTasks) await this.finish(task, false, []);
+        for (const {disposition, ...task} of failedTasks) await this.finish(task, false, [], disposition);
         if (standard.length) await this.emitResults(standard, []);
         if (children.length) {
             await this.addTasks(this.awaitsConsumer ? children.map(child => ({...child, durable: true})) : children);

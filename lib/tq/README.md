@@ -44,6 +44,8 @@ Submit with `worker.addTasks(tasks)` and drain with `await worker.shutdown()`. S
 - Resource locking is optional. Supply `lockProvider` and set `lock: true` for task identity or `lock: {key, ttlMs}` for a shared resource. Lock contention does not consume attempts. Use a distributed provider across processes.
 - A finalizing task records pending children and the join identity. Recovery can finish publishing them without rerunning the parent. A conflicting child ID leaves the parent recoverable. Configure a shared barrier on every flow worker. Redis keeps unfinished barriers and terminal markers beyond the result TTL.
 
+An executor can choose the outcome of an individual failure. `actions.fail(task, error)` follows the retry budget. `actions.fail(task, {disposition: 'quarantine', reason: error})` immediately makes the task available for operator replay. `actions.fail(task, {disposition: 'discard', reason: error})` records a terminal discard without retry. Both terminal choices count as failed flow steps. Batch executors can choose per task or pass the same failure to `failAll()`.
+
 ### Deterministic execution in tests
 
 Configure the handler with `schedulerMode: 'manual'` and an `ImmediateQueue`. Register executors normally, then start the handler.
