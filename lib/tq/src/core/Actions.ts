@@ -1,4 +1,4 @@
-import type {ExecutorActions, TaskFailure, TerminalFailure} from "./base/interfaces";
+import type {ExecutorActions} from "./base/interfaces";
 import {Logger, LogLevel} from "@supergrowthai/utils";
 import {executionKey, tId} from "../utils/task-id-gen.js";
 import {CronTask} from "../adapters";
@@ -16,7 +16,7 @@ interface ActionEntry<ID = any> {
     task?: CronTask<ID>;  // The task passed to success/fail
     newTasks?: CronTask<ID>[];     // Tasks to add
     result?: unknown;              // Result from success(task, result)
-    error?: TaskFailure;
+    error?: Error | string;
     meta?: Record<string, unknown>; // Meta from fail(task, error, meta)
 }
 
@@ -27,7 +27,6 @@ interface TaskContext<ID = any> {
 
 export interface ActionResults<ID = any> {
     failedTasks: CronTask<ID>[];
-    failureDispositions?: Map<CronTask<ID>, TerminalFailure['disposition']>;
     successTasks: CronTask<ID>[];
     newTasks: CronTask<ID>[];
     ignoredTasks: CronTask<ID>[];
@@ -60,23 +59,8 @@ function enrichTaskWithResult<ID>(task: CronTask<ID>, result: unknown): CronTask
     return task;
 }
 
-function isTerminalFailure(error: TaskFailure | undefined): error is TerminalFailure {
-    return typeof error === 'object' && error !== null && !(error instanceof Error) &&
-        (error.disposition === 'quarantine' || error.disposition === 'discard');
-}
-
-function collectFailure<ID>(results: ActionResults<ID>, task: CronTask<ID>, failure?: TaskFailure, meta?: Record<string, unknown>): void {
-    let error: Error | string | undefined;
-    if (isTerminalFailure(failure)) {
-        error = failure.reason;
-        task = {...task};
-        if (!results.failureDispositions) results.failureDispositions = new Map();
-        results.failureDispositions.set(task, failure.disposition);
-    } else {
-        error = failure;
-    }
-    results.failedTasks.push(task);
-    if (error === undefined && !meta) return;
+function enrichTaskWithError<ID>(task: CronTask<ID>, error?: Error | string, meta?: Record<string, unknown>): CronTask<ID> {
+    if (error === undefined && !meta) return task;
 
     const errorFields: Record<string, unknown> = {};
     if (error instanceof Error) {
@@ -91,6 +75,7 @@ function collectFailure<ID>(results: ActionResults<ID>, task: CronTask<ID>, fail
         ...errorFields,
         ...meta
     };
+    return task;
 }
 
 export class Actions<ID = any> implements ExecutorActions<ID> {
@@ -99,7 +84,7 @@ export class Actions<ID = any> implements ExecutorActions<ID> {
     private childCount = 0;
     setBatch(tasks: CronTask<ID>[]) { this.batch = tasks; }
     successAll() { for (const t of this.batch) this.success(t); }
-    failAll(error?: TaskFailure) { for (const t of this.batch) this.fail(t, error); }
+    failAll(error?: Error | string) { for (const t of this.batch) this.fail(t, error); }
     private countChildren(count: number) {
         if (this.childCount + count > 10000) throw new Error('Child task limit exceeded');
         this.childCount += count;
@@ -143,7 +128,7 @@ export class Actions<ID = any> implements ExecutorActions<ID> {
             log: taskLog,
             signal: this.signal,
 
-            fail: (t: CronTask<ID>, error?: TaskFailure, meta?: Record<string, unknown>) => {
+            fail: (t: CronTask<ID>, error?: Error | string, meta?: Record<string, unknown>) => {
                 context.actions.push({
                     type: 'fail',
                     timestamp: Date.now(),
@@ -192,7 +177,7 @@ export class Actions<ID = any> implements ExecutorActions<ID> {
     }
 
     // For multi-task executors - they use the root Actions directly (no forking)
-    fail(task: CronTask<ID>, error?: TaskFailure, meta?: Record<string, unknown>): void {
+    fail(task: CronTask<ID>, error?: Error | string, meta?: Record<string, unknown>): void {
         const taskId = executionKey(task);
         let context = this.taskContexts.get(taskId);
         if (!context) {
@@ -382,10 +367,6 @@ export class Actions<ID = any> implements ExecutorActions<ID> {
      * Check the result status for a specific task
      * Returns 'success', 'fail', or 'pending' (no action recorded yet)
      */
-    hasTerminalFailure(taskId: string): boolean {
-        return isTerminalFailure(this.taskContexts.get(taskId)?.actions.find(action => action.type === 'fail')?.error);
-    }
-
     getTaskResultStatus(taskId: string): 'success' | 'fail' | 'pending' {
         const context = this.taskContexts.get(taskId);
         if (!context) return 'pending';
@@ -429,7 +410,7 @@ export class Actions<ID = any> implements ExecutorActions<ID> {
                         this.taskContexts.delete(targetTaskId);
                     }
                 } else if (action.type === 'fail' && action.task) {
-                    collectFailure(results, action.task, action.error, action.meta);
+                    results.failedTasks.push(enrichTaskWithError(action.task, action.error, action.meta));
                     const targetTaskId = executionKey(action.task);
                     if (targetTaskId !== taskId) {
                         this.taskContexts.delete(targetTaskId);
@@ -482,7 +463,7 @@ export class Actions<ID = any> implements ExecutorActions<ID> {
                             }
                             results.successTasks.push(enrichTaskWithResult(action.task, action.result));
                         } else if (action.type === 'fail' && action.task) {
-                            collectFailure(results, action.task, action.error, action.meta);
+                            results.failedTasks.push(enrichTaskWithError(action.task, action.error, action.meta));
                         } else if (action.type === 'addTasks' && action.newTasks) {
                             results.newTasks.push(...action.newTasks);
                         }

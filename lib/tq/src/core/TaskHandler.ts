@@ -1,9 +1,9 @@
 import {getEnvironmentQueueName, type BatchOutcome} from '@supergrowthai/mq';
 import {executionKey} from '../utils/task-id-gen';
 import {MatureTaskScheduler} from './MatureTaskScheduler';
-import {computeRetryDecision, retryPolicy} from './async/retry-utils';
+import {computeRetryDecision, retryPolicy, terminalFailurePatch} from './async/retry-utils';
 import type {ITaskLockProvider, TaskLease} from './locks';
-import type {IBaseExecutor, TerminalFailure} from './base/interfaces';
+import type {IBaseExecutor} from './base/interfaces';
 import {TaskStore} from "./TaskStore.js";
 import {Logger, LogLevel} from "@supergrowthai/utils"
 import {TaskRunner} from "./TaskRunner.js";
@@ -125,7 +125,7 @@ export class TaskHandler<ID> {
             task => messageQueue.addMessages(task.queue_id, [task]),
             task => this.finalize(task),
             (type, task, error) => this.event(type, task, error),
-            dispatchLeaseMs);
+            dispatchLeaseMs, task => this.policy(task).onExhausted);
         const {queues = {}} = options;
         for (const [name, limits] of Object.entries(queues)) {
             this.queueLimits.set(getEnvironmentQueueName(name as QueueName), limits);
@@ -285,9 +285,11 @@ export class TaskHandler<ID> {
                 durable,
                 ...(task.retries != null || policy.retries != null ? {retries: retry.retries} : {}),
                 ...(task.retry_after != null || policy.retryDelayMs != null ? {retry_after: retry.retry_after} : {}),
-                partition_key: policy.getPartitionKey?.(task) ?? task.partition_key,
                 ...(persist ? {revision: crypto.randomUUID(), attempt_count: 0} : {})
             };
+            const partitionKey = policy.getPartitionKey?.(task);
+            if (partitionKey != null) next.partition_key = partitionKey;
+            else if (next.partition_key == null) delete next.partition_key;
             if (origin) next.origin_id = origin;
             else delete next.origin_id;
             delete next.dispatch_id;
@@ -350,9 +352,10 @@ export class TaskHandler<ID> {
         }, 'live') && status === 'quarantined') this.event('quarantined', row);
     }
 
-    private async finish(task: CronTask<ID>, success: boolean, children: CronTask<ID>[], disposition?: TerminalFailure['disposition']) {
-        const policy = retryPolicy(task, this.policy(task));
-        const decision = success ? undefined : computeRetryDecision({...task, ...policy}, policy.retries, disposition);
+    private async finish(task: CronTask<ID>, success: boolean, children: CronTask<ID>[]) {
+        const executor = this.policy(task);
+        const policy = retryPolicy(task, executor);
+        const decision = success ? undefined : computeRetryDecision({...task, ...policy}, policy.retries);
         const retry = decision?.retryTask;
         const now = new Date();
         const patch: Partial<CronTask<ID>> = {
@@ -361,8 +364,8 @@ export class TaskHandler<ID> {
             execution_stats: retry?.execution_stats ?? task.execution_stats,
             execution_result: task.execution_result,
             execute_at: retry?.execute_at ?? now, lease_until: now,
-            ...(disposition === 'discard' ? {metadata: {...task.metadata, discard_on_finalize: true as const}}
-                : success || retry ? {} : {quarantined_at: now}),
+            ...(decision?.action === 'fail'
+                ? terminalFailurePatch(task, executor.onExhausted, now) : {}),
             pending_children: children.map(child => ({...child, id: child.id ?? this.databaseAdapter.generateId()}))
         };
         const row = Object.assign({}, task, patch);
@@ -386,7 +389,7 @@ export class TaskHandler<ID> {
         else await this.finalize(row);
     }
 
-    async postProcessTasks({failedTasks, failureDispositions, newTasks, successTasks}: ProcessedTaskResult<ID>) {
+    async postProcessTasks({failedTasks, newTasks, successTasks}: ProcessedTaskResult<ID>) {
         for (const task of newTasks) this.requireFlowSupport(task);
         const standard: CronTask<ID>[] = [];
         let children = newTasks;
@@ -396,7 +399,7 @@ export class TaskHandler<ID> {
                 children = [];
             } else standard.push(task);
         }
-        for (const task of failedTasks) await this.finish(task, false, [], failureDispositions?.get(task));
+        for (const task of failedTasks) await this.finish(task, false, []);
         if (standard.length) await this.emitResults(standard, []);
         if (children.length) {
             await this.addTasks(this.awaitsConsumer ? children.map(child => ({...child, durable: true})) : children);

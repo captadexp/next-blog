@@ -2,6 +2,30 @@ import {expect, test, spyOn} from 'bun:test';
 import {KinesisClient, PutRecordsCommand} from '@aws-sdk/client-kinesis';
 import {KinesisQueue} from '../queues/implementations/kinesis';
 import {FileShardLockProvider} from '../shard/lock-providers/FileShardLockProvider';
+import {deserialize, serialize} from 'bson';
+
+test('publishes BSON null partition keys with the configured key or message ID', async () => {
+    const decoded = deserialize(serialize({partition_key: undefined}, {ignoreUndefined: false}));
+    expect(decoded.partition_key).toBeNull();
+    const now = new Date();
+    const message = {id: 'item', type: 'task', queue_id: 'test-queue' as const, status: 'scheduled' as const,
+        created_at: now, updated_at: now, execute_at: now, payload: {}, ...decoded};
+    const shardLockProvider = new FileShardLockProvider('/tmp/unused-mq-batch');
+    const configured = new KinesisQueue<string>({shardLockProvider, defaultPartitionKey: row => 'tenant-' + row.id});
+    const standard = new KinesisQueue<string>({shardLockProvider});
+    const keys: (string | undefined)[] = [];
+    const send = spyOn(KinesisClient.prototype, 'send').mockImplementation(async command => {
+        if (!(command instanceof PutRecordsCommand) || !command.input.Records) throw new Error('Expected Kinesis records');
+        const records = command.input.Records;
+        keys.push(...records.map(record => record.PartitionKey));
+        return {FailedRecordCount: 0, Records: records.map(() => ({ShardId: 'shard', SequenceNumber: '1'}))};
+    });
+    try {
+        await configured.addMessages('test-queue', [message, {...message, partition_key: 'explicit'}]);
+        await standard.addMessages('test-queue', [message]);
+        expect(keys).toEqual(['tenant-item', 'explicit', 'item']);
+    } finally { send.mockRestore(); }
+});
 
 test('publishes batches within the Kinesis record limit', async () => {
     const sizes: number[] = [];

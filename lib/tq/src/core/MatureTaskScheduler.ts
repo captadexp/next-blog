@@ -1,5 +1,7 @@
 import type {QueueName} from '@supergrowthai/mq';
 import type {CronTask, ITaskStorageAdapter} from '../adapters';
+import type {ExhaustionPolicy} from './base/interfaces';
+import {terminalFailurePatch} from './async/retry-utils';
 
 type Task<ID> = CronTask<ID>;
 type Patch<ID> = Partial<Task<ID>>;
@@ -14,6 +16,7 @@ export class MatureTaskScheduler<ID> {
         private readonly finalize: (task: Task<ID>) => Promise<void>,
         private readonly notify: (type: Event, task: Task<ID>, error?: unknown) => void,
         private readonly dispatchLeaseMs: number,
+        private readonly onExhausted?: (task: Task<ID>) => ExhaustionPolicy | undefined,
     ) {}
 
     async runOnce(queue: QueueName, limit: number, signal?: AbortSignal): Promise<void> {
@@ -67,7 +70,7 @@ export class MatureTaskScheduler<ID> {
             status: exhausted ? 'finalizing' : 'scheduled',
             dispatch_id: crypto.randomUUID(),
             execution_stats: {...task.execution_stats, retry_count: attempts, last_error: 'Execution lease expired'},
-            ...(exhausted ? {quarantined_at: new Date()} : {}),
+            ...(exhausted ? terminalFailurePatch(task, this.onExhausted?.(task), new Date()) : {}),
         };
         if (!(await this.store.transition(task, patch, 'expired'))) return;
         this.notify('stalled', task);

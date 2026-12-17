@@ -641,7 +641,7 @@ export class KinesisQueue<ID> implements IMessageQueue<ID> {
     }
 
     private generatePartitionKey(message: BaseMessage<ID>): string {
-        if (message.partition_key !== undefined) return message.partition_key;
+        if (message.partition_key != null) return message.partition_key;
         if (this.config.defaultPartitionKey) return this.config.defaultPartitionKey(message);
         return message.id == null ? crypto.randomUUID() : String(message.id);
     }

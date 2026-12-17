@@ -86,6 +86,19 @@ function manualHandler(mq: ImmediateQueue<ObjectId>) {
     return {registry, handler};
 }
 
+test('submission omits an unset partition key from the MongoDB document', async () => {
+    const {handler} = setup();
+    const future = new Date(Date.now() + 60000);
+    const missing = {...task('missing'), execute_at: future, partition_key: undefined};
+    const explicit = {...task('explicit'), execute_at: future, partition_key: 'tenant'};
+    try {
+        await handler.addTasks([missing, explicit]);
+        const collection = await store.collection;
+        expect(await collection.countDocuments({_id: missing.id, partition_key: {$exists: false}})).toBe(1);
+        expect(await collection.countDocuments({_id: explicit.id, partition_key: 'tenant'})).toBe(1);
+    } finally { await handler.shutdown(); }
+});
+
 test('manual drain completes due MongoDB batches and nested immediate deliveries before returning', async () => {
     class InlineQueue extends ImmediateQueue<ObjectId> { name() { return 'test-inline'; } }
     const {registry, handler} = manualHandler(new InlineQueue());
@@ -193,6 +206,55 @@ test('drain reports a failed attempt and leaves its future retry scheduled', asy
     } finally { await handler.shutdown(); }
 });
 
+test('executor exhaustion policy preserves both scheduled retries before discard', async () => {
+    const {handler, registry} = manualHandler(new ImmediateQueue<ObjectId>());
+    const input = task('event');
+    const attempts: number[] = [];
+    registry.register(queue, 'pk-task', {multiple: false, parallel: false, durable: true, retries: 2,
+        retryDelayMs: 60000, onExhausted: 'discard', async onTask(row, actions) {
+            if (row.attempt_count === undefined) throw new Error('Missing durable attempt');
+            attempts.push(row.attempt_count);
+            actions.fail(row, 'transient');
+        }});
+    await handler.start();
+    try {
+        await handler.addTasks([input]);
+        for (const attempt of [1, 2]) {
+            const [retry] = await store.getTasksByIds([input.id]);
+            expect(retry).toMatchObject({status: 'scheduled', attempt_count: attempt});
+            expect(retry.execute_at.getTime()).toBeGreaterThan(Date.now());
+            expect(await store.transition(retry, {execute_at: new Date(0)})).toBe(true);
+            await handler.runSchedulerOnce();
+        }
+        const [done] = await store.getTasksByIds([input.id]);
+        expect(done).toMatchObject({status: 'discarded', attempt_count: 3, execution_stats: {last_error: 'transient'}});
+        expect(attempts).toEqual([1, 2, 3]);
+    } finally { await handler.shutdown(); }
+});
+
+test('recovery retries an expired lease with budget and discards an exhausted lease without rerunning it', async () => {
+    const {handler, registry} = manualHandler(new ImmediateQueue<ObjectId>());
+    const eligible = task('eligible');
+    const exhausted = task('exhausted');
+    const executed: string[] = [];
+    registry.register(queue, 'pk-task', {multiple: false, parallel: false, retries: 2, onExhausted: 'discard',
+        async onTask(row, actions) { executed.push(row.payload.entity_id); actions.success(row); }});
+    await store.scheduleTasks([eligible, exhausted].map((row, index) => ({
+        ...row, status: 'processing', queue_id: physical, durable: true, retries: 2, attempt_count: 2 + index,
+        revision: crypto.randomUUID(), attempt_id: crypto.randomUUID(), lease_until: new Date(0)
+    })));
+    await handler.start();
+    try {
+        await handler.drainTasks();
+        expect(executed).toEqual(['eligible']);
+        const [completed] = await store.getTasksByIds([eligible.id]);
+        expect(completed).toMatchObject({status: 'executed', attempt_count: 3});
+        const [discarded] = await store.getTasksByIds([exhausted.id]);
+        expect(discarded).toMatchObject({status: 'discarded', attempt_count: 3,
+            execution_stats: {last_error: 'Execution lease expired'}});
+    } finally { await handler.shutdown(); }
+});
+
 test('producer fields cannot bypass retries on ordinary or missing executor outcomes', async () => {
     const {handler, registry} = manualHandler(new ImmediateQueue<ObjectId>());
     const inputs = [{...task('ordinary'), disposition: 'discard'}, {...task('missing'), disposition: 'quarantine'}];
@@ -213,69 +275,62 @@ test('producer fields cannot bypass retries on ordinary or missing executor outc
     } finally { await handler.shutdown(); }
 });
 
-test('standalone async quarantine timestamps an existing MongoDB task and ignores producer dispositions', async () => {
+test.each(['quarantine', 'discard'] as const)('standalone async applies %s only after exhaustion', async onExhausted => {
     const mq = new ImmediateQueue<ObjectId>();
     const registry = new TaskQueuesManager(mq);
-    registry.register(queue, 'pk-task', {multiple: false, parallel: false, retries: 2, async onTask() {}});
-    const inputs = [{...task('quarantine'), disposition: 'discard'}, {...task('retry'), disposition: 'discard'}];
+    registry.register(queue, 'pk-task', {multiple: false, parallel: false, retries: 2, onExhausted, async onTask() {}});
+    const inputs = [{...task('exhausted'), execution_stats: {retry_count: 2}}, {...task('retry'), disposition: 'discard'}];
     await store.scheduleTasks(inputs);
     try {
         for (const row of inputs) {
             const actions = new Actions<ObjectId>('async');
-            actions.forkForTask(row).fail(row, row.id.equals(inputs[0].id)
-                ? {disposition: 'quarantine', reason: 'invalid'} : 'transient');
+            actions.forkForTask(row).fail(row, 'transient');
             const completion = new AsyncActions(mq, new TaskStore(store), registry, actions, row, () => store.generateId());
             await completion.onPromiseFulfilled();
         }
-        const [quarantined] = await store.getTasksByIds([inputs[0].id]);
-        expect(quarantined.status).toBe('quarantined');
-        expect(quarantined.quarantined_at).toBeInstanceOf(Date);
+        const [terminal] = await store.getTasksByIds([inputs[0].id]);
+        expect(terminal.status).toBe(onExhausted === 'discard' ? 'discarded' : 'quarantined');
+        if (onExhausted === 'quarantine') expect(terminal.quarantined_at).toBeInstanceOf(Date);
         const [retried] = await store.getTasksByIds([inputs[1].id]);
         expect(retried).toMatchObject({status: 'scheduled', execution_stats: {retry_count: 1}});
         expect(retried.quarantined_at).toBeUndefined();
     } finally { await mq.shutdown(); }
 });
 
-test('one event batch persists discard, quarantine and scheduled retry independently', async () => {
+test('batch failure preserves remaining retries and discards exhausted records', async () => {
     const mq = new ImmediateQueue<ObjectId>();
     const registry = new TaskQueuesManager(mq);
     const handler = new TaskHandler({messageQueue: mq, taskQueuesManager: registry, storage: store, schedulerMode: 'manual'});
-    const events = [task('discard'), task('quarantine'), task('retry')];
+    const events = [{...task('discard'), retries: 0}, task('retry')];
     const batches: number[] = [];
-    registry.register(queue, 'pk-task', {multiple: true, retries: 3, retryDelayMs: 60000,
+    registry.register(queue, 'pk-task', {multiple: true, retries: 3, onExhausted: 'discard', retryDelayMs: 60000,
         async onTasks(rows, actions) {
             batches.push(rows.length);
-            for (const row of rows) {
-                const choice = row.payload.entity_id;
-                if (choice === 'discard' || choice === 'quarantine') {
-                    actions.fail(row, {disposition: choice, reason: 'invalid event'});
-                } else actions.fail(row, 'temporary failure');
-            }
+            actions.failAll('temporary failure');
         }});
     await handler.start();
     try {
         await handler.addTasks(events);
         await expect(handler.drainTasks()).rejects.toThrow('Task drain observed failures');
         const rows = await store.getTasksByIds(events.map(row => row.id));
-        for (const [index, status] of (['discarded', 'quarantined', 'scheduled'] as const).entries()) {
+        for (const [index, status] of (['discarded', 'scheduled'] as const).entries()) {
             const row = rows.find(item => item.id?.equals(events[index].id));
             expect(row?.status).toBe(status);
-            expect(row?.execution_stats?.last_error).toBe(index === 2 ? 'temporary failure' : 'invalid event');
+            expect(row?.execution_stats?.last_error).toBe('temporary failure');
         }
-        expect(batches).toEqual([3]);
-        expect((await handler.getQuarantinedTasks(queue)).map(row => String(row.id))).toEqual([String(events[1].id)]);
+        expect(batches).toEqual([2]);
         expect(await handler.retryQuarantinedTask(events[0].id)).toBe(false);
     } finally { await handler.shutdown(); }
 });
 
-test('a durable explicit discard survives interrupted finalization and runs the executor once', async () => {
+test('a durable discard survives interrupted finalization and runs the executor once', async () => {
     const {handler, registry} = manualHandler(new ImmediateQueue<ObjectId>());
     const event = task('obsolete');
     let attempts = 0;
-    registry.register(queue, 'pk-task', {multiple: false, parallel: false, durable: true, retries: 3,
+    registry.register(queue, 'pk-task', {multiple: false, parallel: false, durable: true, retries: 0, onExhausted: 'discard',
         async onTask(row, actions) {
             attempts++;
-            actions.fail(row, {disposition: 'discard', reason: new Error('obsolete')});
+            actions.fail(row, new Error('obsolete'));
         }});
     await handler.start();
     try {
@@ -307,8 +362,8 @@ test('a discarded flow step reaches the join as a terminal failure', async () =>
             config: {join: {type: 'lc-join-task', queue_id: queue}}});
         actions.success(row);
     }});
-    registry.register(queue, 'lc-step-task', {multiple: true, retries: 5, async onTasks(_, actions) {
-        actions.failAll({disposition: 'discard', reason: 'obsolete step'});
+    registry.register(queue, 'lc-step-task', {multiple: true, retries: 0, onExhausted: 'discard', async onTasks(_, actions) {
+        actions.failAll('obsolete step');
     }});
     registry.register(queue, 'lc-join-task', {multiple: false, parallel: false, async onTask(row, actions) {
         joins.push(row.payload);

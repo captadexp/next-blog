@@ -270,7 +270,7 @@ export class TaskRunner<ID> {
                             } else if (resultStatus === 'fail') {
                                 const retryCount = (task.execution_stats?.retry_count as number) || 0;
                                 const maxRetries = task.retries ?? executor.retries ?? 0;
-                                const willRetry = retryCount < maxRetries && !actions.hasTerminalFailure(executionKey(task));
+                                const willRetry = retryCount < maxRetries;
                                 this.emitTaskFailed(task, this.workerId, new Error('Task failed'), willRetry, undefined, taskRunnerId);
                             }
                         }
@@ -304,7 +304,7 @@ export class TaskRunner<ID> {
                             } else if (resultStatus === 'fail') {
                                 const retryCount = (task.execution_stats?.retry_count as number) || 0;
                                 const maxRetries = task.retries ?? executor.retries ?? 0;
-                                const willRetry = retryCount < maxRetries && !actions.hasTerminalFailure(executionKey(task));
+                                const willRetry = retryCount < maxRetries;
                                 this.emitTaskFailed(task, this.workerId, new Error('Task failed'), willRetry, undefined, taskRunnerId);
                             }
                         } else {
@@ -353,7 +353,7 @@ export class TaskRunner<ID> {
                                 } else if (resultStatus === 'fail') {
                                     const retryCount = (task.execution_stats?.retry_count as number) || 0;
                                     const maxRetries = task.retries ?? executor.retries ?? 0;
-                                    const willRetry = retryCount < maxRetries && !actions.hasTerminalFailure(executionKey(task));
+                                    const willRetry = retryCount < maxRetries;
                                     this.emitTaskFailed(task, this.workerId, new Error('Task failed'), willRetry, undefined, taskRunnerId);
                                 }
                             }

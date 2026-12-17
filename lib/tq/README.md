@@ -44,9 +44,9 @@ Submit with `worker.addTasks(tasks)` and drain with `await worker.shutdown()`. S
 - Resource locking is optional. Supply `lockProvider` and set `lock: true` for task identity or `lock: {key, ttlMs}` for a shared resource. Lock contention does not consume attempts. Use a distributed provider across processes.
 - A finalizing task records pending children and the join identity. Recovery can finish publishing them without rerunning the parent. A conflicting child ID leaves the parent recoverable. Configure a shared barrier on every flow worker. Redis keeps unfinished barriers and terminal markers beyond the result TTL.
 
-An executor can choose the outcome of an individual failure. `actions.fail(task, error)` follows the retry budget. `actions.fail(task, {disposition: 'quarantine', reason: error})` immediately makes the task available for operator replay. `actions.fail(task, {disposition: 'discard', reason: error})` records a terminal discard without retry. Both terminal choices count as failed flow steps. Batch executors can choose per task or pass the same failure to `failAll()`.
+Set `retries: 2, onExhausted: 'discard'` on an executor to allow the initial attempt and two retries, then discard the task if the last attempt fails or its lease expires. Register the same policy on every runner that can recover the queue. TaskHandler defaults to quarantine on exhaustion. Report failures with `actions.fail(task, error)` or `actions.failAll(error)`. Both terminal outcomes count as failed flow steps.
 
-Upgrade all runners sharing the task store to 2.2 before enabling explicit discard. Before rolling back to 2.1, finish pending discard finalizations with a 2.2 runner. A 2.1 finalizer treats an interrupted discard as a success.
+Upgrade all runners sharing the task store to a version supporting the selected policy before enabling discard. Before rolling back to 2.1, finish pending discard finalizations with a compatible runner. A 2.1 finalizer treats an interrupted discard as a success.
 
 ### Deterministic execution in tests
 

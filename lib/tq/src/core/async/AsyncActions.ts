@@ -4,9 +4,8 @@ import {Actions} from "../Actions.js";
 import {IMessageQueue, QueueName} from "@supergrowthai/mq";
 import {executionKey, tId} from "../../utils/task-id-gen.js";
 import {CronTask} from "../../adapters";
-import type {TerminalFailure} from '../base/interfaces';
 import {TaskQueuesManager} from "../TaskQueuesManager.js";
-import {computeRetryDecision, retryPolicy} from "./retry-utils.js";
+import {computeRetryDecision, retryPolicy, type RetryDecision} from "./retry-utils.js";
 import type {IEntityProjectionProvider, EntityProjectionConfig, EntityTaskProjection} from "../entity/IEntityProjectionProvider.js";
 import {buildProjection, syncProjections} from "../entity/IEntityProjectionProvider.js";
 import type {FlowMiddleware} from "../flow/FlowMiddleware.js";
@@ -68,14 +67,14 @@ export class AsyncActions<ID = any> {
             `${results.newTasks.length} new tasks`);
 
         // Process failed tasks with retry logic
-        if (results.failedTasks.length > 0) {
-            for (const failedTask of results.failedTasks) {
-                try {
-                    await this.processFailedTaskWithRetry(failedTask, results.failureDispositions?.get(failedTask));
-                } catch (err) {
-                    logger.error(`[AsyncActions] Failed to process failed task:`, err);
-                    throw err;
-                }
+        const finalFailedTasks: CronTask<ID>[] = [];
+        for (const failedTask of results.failedTasks) {
+            try {
+                const outcome = await this.processFailedTaskWithRetry(failedTask);
+                if (outcome === 'fail') finalFailedTasks.push(failedTask);
+            } catch (err) {
+                logger.error(`[AsyncActions] Failed to process failed task:`, err);
+                throw err;
             }
         }
 
@@ -115,18 +114,6 @@ export class AsyncActions<ID = any> {
         // RFC-002: Flow middleware — process terminal tasks for barrier tracking and join dispatch
         if (this.flowMiddleware) {
             try {
-                // Collect final failures (not retries) for flow middleware
-                const finalFailedTasks: CronTask<ID>[] = [];
-                for (const failedTask of results.failedTasks) {
-                    const executor = this.taskQueue.getExecutor(failedTask.queue_id, failedTask.type);
-                    const maxRetries = retryPolicy(failedTask, executor).retries;
-                    const decision = computeRetryDecision(failedTask, maxRetries, results.failureDispositions?.get(failedTask));
-                    // Only include final failures (no more retries)
-                    if (decision.action !== 'retry') {
-                        finalFailedTasks.push(failedTask);
-                    }
-                }
-
                 if (results.successTasks.length > 0 || finalFailedTasks.length > 0) {
                     const flowResult = await this.flowMiddleware.onPostProcess({
                         successTasks: results.successTasks,
@@ -155,10 +142,10 @@ export class AsyncActions<ID = any> {
     /**
      * Process a failed task through the retry pipeline
      */
-    private async processFailedTaskWithRetry(failedTask: CronTask<ID>, disposition: TerminalFailure['disposition'] | undefined): Promise<void> {
+    private async processFailedTaskWithRetry(failedTask: CronTask<ID>): Promise<RetryDecision<ID>['action']> {
         const executor = this.taskQueue.getExecutor(failedTask.queue_id, failedTask.type);
         const maxRetries = retryPolicy(failedTask, executor).retries;
-        const decision = computeRetryDecision(failedTask, maxRetries, disposition);
+        const decision = computeRetryDecision(failedTask, maxRetries);
         const willRetry = decision.action === 'retry';
 
         if (willRetry) {
@@ -166,7 +153,7 @@ export class AsyncActions<ID = any> {
             await this.taskStore.updateTasksForRetry([decision.retryTask]);
         } else {
             logger.info(`[AsyncActions] Async task ${this.taskId} exhausted retries, marking as failed`);
-            await this.taskStore.markTasksAsFailed([failedTask], disposition);
+            await this.taskStore.markTasksAsFailed([failedTask], executor?.onExhausted);
 
             // RFC-003: Emit 'failed' entity projection for final-failed async tasks
             const errorMsg = failedTask.execution_stats?.last_error as string || 'Task failed';
@@ -185,6 +172,7 @@ export class AsyncActions<ID = any> {
                 logger.error(`[AsyncActions] Lifecycle onFailed error:`, err);
             }
         }
+        return decision.action;
     }
 
     private async scheduleNewTasks(tasks: CronTask<ID>[]): Promise<void> {

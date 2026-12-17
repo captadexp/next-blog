@@ -1,11 +1,18 @@
 import {CronTask} from "../../adapters";
-import type {TerminalFailure} from '../base/interfaces';
+import type {ExhaustionPolicy} from '../base/interfaces';
 
 const MAX_RETRY_DELAY_MS = 5 * 60 * 1000; // 5 minutes
 
 export type RetryDecision<ID> =
     | {action: 'retry'; retryTask: CronTask<ID>}
     | {action: 'fail'; retryTask?: never};
+
+export function terminalFailurePatch<ID>(
+    task: CronTask<ID>, onExhausted: ExhaustionPolicy | undefined, now: Date
+): Partial<CronTask<ID>> {
+    if (onExhausted === 'discard') return {metadata: {...task.metadata, discard_on_finalize: true}};
+    return {quarantined_at: now};
+}
 
 export function retryPolicy<ID>(task: CronTask<ID>, executor?: {retries?: number; retryDelayMs?: number}) {
     const {retries = 0, retryDelayMs = 2000} = executor === undefined ? {} : executor;
@@ -19,10 +26,8 @@ export function retryPolicy<ID>(task: CronTask<ID>, executor?: {retries?: number
 
 export function computeRetryDecision<ID>(
     task: CronTask<ID>,
-    maxRetries: number,
-    disposition?: TerminalFailure['disposition']
+    maxRetries: number
 ): RetryDecision<ID> {
-    if (disposition !== undefined) return {action: 'fail'};
     const {retry_count = 0} = {...task.execution_stats};
     const retryCount = task.attempt_id && task.attempt_count ? task.attempt_count - 1 : retry_count;
     if (typeof retryCount !== 'number' || !Number.isSafeInteger(retryCount) || retryCount < 0) {

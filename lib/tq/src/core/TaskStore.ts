@@ -1,5 +1,5 @@
 import type {CronTask, ITaskStorageAdapter} from "../adapters";
-import type {TerminalFailure} from './base/interfaces';
+import type {ExhaustionPolicy} from './base/interfaces';
 import {getEnvironmentQueueName} from "@supergrowthai/mq";
 
 class TaskStore<ID> {
@@ -40,12 +40,12 @@ class TaskStore<ID> {
         await this.databaseAdapter.markTasksAsExecuted(tasks);
     }
 
-    async markTasksAsFailed(tasks: CronTask<ID>[], disposition?: TerminalFailure['disposition']): Promise<void> {
-        const status = disposition === 'quarantine' ? 'quarantined' : disposition === 'discard' ? 'discarded' : 'failed';
+    async markTasksAsFailed(tasks: CronTask<ID>[], onExhausted?: ExhaustionPolicy): Promise<void> {
+        const status = onExhausted === 'quarantine' ? 'quarantined' : onExhausted === 'discard' ? 'discarded' : 'failed';
         const tasksWithStatus = tasks.map((task): CronTask<ID> => ({
             ...task,
             status,
-            ...(disposition === 'quarantine' ? {quarantined_at: new Date()} : {}),
+            ...(onExhausted === 'quarantine' ? {quarantined_at: new Date()} : {}),
             execution_stats: {
                 ...(task.execution_stats || {}),
                 failed_at: new Date()
