@@ -386,7 +386,7 @@ export class TaskHandler<ID> {
         else await this.finalize(row);
     }
 
-    async postProcessTasks({failedTasks, newTasks, successTasks}: ProcessedTaskResult<ID>) {
+    async postProcessTasks({failedTasks, failureDispositions, newTasks, successTasks}: ProcessedTaskResult<ID>) {
         for (const task of newTasks) this.requireFlowSupport(task);
         const standard: CronTask<ID>[] = [];
         let children = newTasks;
@@ -396,7 +396,7 @@ export class TaskHandler<ID> {
                 children = [];
             } else standard.push(task);
         }
-        for (const {disposition, ...task} of failedTasks) await this.finish(task, false, [], disposition);
+        for (const task of failedTasks) await this.finish(task, false, [], failureDispositions?.get(task));
         if (standard.length) await this.emitResults(standard, []);
         if (children.length) {
             await this.addTasks(this.awaitsConsumer ? children.map(child => ({...child, durable: true})) : children);

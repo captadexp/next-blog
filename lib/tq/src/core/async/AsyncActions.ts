@@ -4,7 +4,7 @@ import {Actions} from "../Actions.js";
 import {IMessageQueue, QueueName} from "@supergrowthai/mq";
 import {executionKey, tId} from "../../utils/task-id-gen.js";
 import {CronTask} from "../../adapters";
-import type {FailedTask} from '../task-processor-types';
+import type {TerminalFailure} from '../base/interfaces';
 import {TaskQueuesManager} from "../TaskQueuesManager.js";
 import {computeRetryDecision, retryPolicy} from "./retry-utils.js";
 import type {IEntityProjectionProvider, EntityProjectionConfig, EntityTaskProjection} from "../entity/IEntityProjectionProvider.js";
@@ -71,7 +71,7 @@ export class AsyncActions<ID = any> {
         if (results.failedTasks.length > 0) {
             for (const failedTask of results.failedTasks) {
                 try {
-                    await this.processFailedTaskWithRetry(failedTask);
+                    await this.processFailedTaskWithRetry(failedTask, results.failureDispositions?.get(failedTask));
                 } catch (err) {
                     logger.error(`[AsyncActions] Failed to process failed task:`, err);
                     throw err;
@@ -120,7 +120,7 @@ export class AsyncActions<ID = any> {
                 for (const failedTask of results.failedTasks) {
                     const executor = this.taskQueue.getExecutor(failedTask.queue_id, failedTask.type);
                     const maxRetries = retryPolicy(failedTask, executor).retries;
-                    const decision = computeRetryDecision(failedTask, maxRetries, failedTask.disposition);
+                    const decision = computeRetryDecision(failedTask, maxRetries, results.failureDispositions?.get(failedTask));
                     // Only include final failures (no more retries)
                     if (decision.action !== 'retry') {
                         finalFailedTasks.push(failedTask);
@@ -155,7 +155,7 @@ export class AsyncActions<ID = any> {
     /**
      * Process a failed task through the retry pipeline
      */
-    private async processFailedTaskWithRetry({disposition, ...failedTask}: FailedTask<ID>): Promise<void> {
+    private async processFailedTaskWithRetry(failedTask: CronTask<ID>, disposition: TerminalFailure['disposition'] | undefined): Promise<void> {
         const executor = this.taskQueue.getExecutor(failedTask.queue_id, failedTask.type);
         const maxRetries = retryPolicy(failedTask, executor).retries;
         const decision = computeRetryDecision(failedTask, maxRetries, disposition);

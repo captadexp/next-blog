@@ -1,5 +1,5 @@
 import {ITaskStorageAdapter, TaskStorageLifecycleConfig} from "./ITaskStorageAdapter.js";
-import {CronTask} from "./types.js";
+import {CronTask, taskUpsertUpdate} from "./types.js";
 import {Logger, LogLevel} from "@supergrowthai/utils";
 import {PrismaClient} from "@prisma/client/extension";
 import type {ITaskLifecycleProvider} from "../core/lifecycle.js";
@@ -234,7 +234,7 @@ export class PrismaAdapter<
                 const id = task.id ?? this.generateId();
                 await model.upsert({where: {id}, create: {...task, id, updated_at: now}, update: {}});
                 await model.updateMany({where: {id, revision: null, status: {in:['scheduled','processing']}},
-                    data: {status: task.status, execute_at: task.execute_at, execution_stats: task.execution_stats, updated_at: now}});
+                    data: taskUpsertUpdate(task, now)});
             }
         });
     }

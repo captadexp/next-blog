@@ -1,6 +1,6 @@
 import {Collection, ObjectId} from "mongodb";
 import {ITaskStorageAdapter, TaskStorageLifecycleConfig} from "./ITaskStorageAdapter.js";
-import {CronTask} from "./types.js";
+import {CronTask, taskUpsertUpdate} from "./types.js";
 import {Logger, LogLevel} from "@supergrowthai/utils";
 import type {ITaskLifecycleProvider} from "../core/lifecycle.js";
 import {randomUUID} from 'node:crypto';
@@ -231,7 +231,7 @@ export abstract class MongoDbAdapter implements ITaskStorageAdapter<ObjectId> {
         await collection.bulkWrite(prepared.map(task => ({
             updateOne: {
                 filter: {_id: task.id, revision: {$exists: false}, status: {$in: ['scheduled', 'processing']}},
-                update: {$set: {status: task.status, execute_at: task.execute_at, execution_stats: task.execution_stats, updated_at: now}},
+                update: {$set: taskUpsertUpdate(task, now)},
             },
         })), {ordered: false});
     }

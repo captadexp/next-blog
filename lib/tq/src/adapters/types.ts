@@ -22,3 +22,9 @@ export type CronTask<ID = any> = BaseMessage<ID> & {
     /** Optional entity binding for RFC-003 entity-task projection */
     entity?: { id: string; type: string }
 }
+
+export function taskUpsertUpdate<ID>(task: CronTask<ID>, updated_at: Date) {
+    const {status, execute_at, execution_stats, quarantined_at} = task;
+    return {status, execute_at, execution_stats, updated_at,
+        ...(quarantined_at === undefined ? {} : {quarantined_at})};
+}

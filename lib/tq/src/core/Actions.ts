@@ -1,5 +1,4 @@
 import type {ExecutorActions, TaskFailure, TerminalFailure} from "./base/interfaces";
-import type {FailedTask} from './task-processor-types';
 import {Logger, LogLevel} from "@supergrowthai/utils";
 import {executionKey, tId} from "../utils/task-id-gen.js";
 import {CronTask} from "../adapters";
@@ -27,7 +26,8 @@ interface TaskContext<ID = any> {
 }
 
 export interface ActionResults<ID = any> {
-    failedTasks: FailedTask<ID>[];
+    failedTasks: CronTask<ID>[];
+    failureDispositions?: Map<CronTask<ID>, TerminalFailure['disposition']>;
     successTasks: CronTask<ID>[];
     newTasks: CronTask<ID>[];
     ignoredTasks: CronTask<ID>[];
@@ -65,9 +65,18 @@ function isTerminalFailure(error: TaskFailure | undefined): error is TerminalFai
         (error.disposition === 'quarantine' || error.disposition === 'discard');
 }
 
-function enrichTaskWithError<ID>(task: CronTask<ID>, failure?: TaskFailure, meta?: Record<string, unknown>): FailedTask<ID> {
-    const error = isTerminalFailure(failure) ? failure.reason : failure;
-    if (failure === undefined && !meta) return task;
+function collectFailure<ID>(results: ActionResults<ID>, task: CronTask<ID>, failure?: TaskFailure, meta?: Record<string, unknown>): void {
+    let error: Error | string | undefined;
+    if (isTerminalFailure(failure)) {
+        error = failure.reason;
+        task = {...task};
+        if (!results.failureDispositions) results.failureDispositions = new Map();
+        results.failureDispositions.set(task, failure.disposition);
+    } else {
+        error = failure;
+    }
+    results.failedTasks.push(task);
+    if (error === undefined && !meta) return;
 
     const errorFields: Record<string, unknown> = {};
     if (error instanceof Error) {
@@ -77,13 +86,11 @@ function enrichTaskWithError<ID>(task: CronTask<ID>, failure?: TaskFailure, meta
         errorFields.last_error = error;
     }
 
-    // Mutate in place — tasks are already extracted copies
     task.execution_stats = {
-        ...(task.execution_stats || {}),
+        ...task.execution_stats,
         ...errorFields,
-        ...(meta || {})
+        ...meta
     };
-    return isTerminalFailure(failure) ? {...task, disposition: failure.disposition} : task;
 }
 
 export class Actions<ID = any> implements ExecutorActions<ID> {
@@ -422,7 +429,7 @@ export class Actions<ID = any> implements ExecutorActions<ID> {
                         this.taskContexts.delete(targetTaskId);
                     }
                 } else if (action.type === 'fail' && action.task) {
-                    results.failedTasks.push(enrichTaskWithError(action.task, action.error, action.meta));
+                    collectFailure(results, action.task, action.error, action.meta);
                     const targetTaskId = executionKey(action.task);
                     if (targetTaskId !== taskId) {
                         this.taskContexts.delete(targetTaskId);
@@ -475,7 +482,7 @@ export class Actions<ID = any> implements ExecutorActions<ID> {
                             }
                             results.successTasks.push(enrichTaskWithResult(action.task, action.result));
                         } else if (action.type === 'fail' && action.task) {
-                            results.failedTasks.push(enrichTaskWithError(action.task, action.error, action.meta));
+                            collectFailure(results, action.task, action.error, action.meta);
                         } else if (action.type === 'addTasks' && action.newTasks) {
                             results.newTasks.push(...action.newTasks);
                         }

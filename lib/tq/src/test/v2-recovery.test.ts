@@ -11,6 +11,9 @@ import {migrateV1Tasks} from '../migrate';
 import {TaskQueuesManager} from '../core/TaskQueuesManager';
 import {TaskHandler} from '../core/TaskHandler';
 import {AsyncTaskManager} from '../core/async/AsyncTaskManager';
+import {AsyncActions} from '../core/async/AsyncActions';
+import {Actions} from '../core/Actions';
+import {TaskStore} from '../core/TaskStore';
 import {MemoryTaskLockProvider} from '../core/locks';
 
 const queue = 'test-fix-queue';
@@ -188,6 +191,49 @@ test('drain reports a failed attempt and leaves its future retry scheduled', asy
         expect(row.execute_at.getTime()).toBeGreaterThan(Date.now());
         expect(attempts).toBe(1);
     } finally { await handler.shutdown(); }
+});
+
+test('producer fields cannot bypass retries on ordinary or missing executor outcomes', async () => {
+    const {handler, registry} = manualHandler(new ImmediateQueue<ObjectId>());
+    const inputs = [{...task('ordinary'), disposition: 'discard'}, {...task('missing'), disposition: 'quarantine'}];
+    registry.register(queue, 'pk-task', {multiple: false, parallel: false, durable: true, retries: 2, retryDelayMs: 60000,
+        async onTask(row, actions) {
+            if (row.payload.entity_id === 'ordinary') actions.fail(row, 'transient');
+        }});
+    await handler.start();
+    try {
+        await handler.addTasks(inputs);
+        await expect(handler.drainTasks()).rejects.toThrow('Task drain observed failures');
+        const rows = await store.getTasksByIds(inputs.map(row => row.id));
+        expect(rows).toHaveLength(2);
+        for (const row of rows) {
+            expect(row).toMatchObject({status: 'scheduled', attempt_count: 1});
+            expect(row.execute_at.getTime()).toBeGreaterThan(Date.now());
+        }
+    } finally { await handler.shutdown(); }
+});
+
+test('standalone async quarantine timestamps an existing MongoDB task and ignores producer dispositions', async () => {
+    const mq = new ImmediateQueue<ObjectId>();
+    const registry = new TaskQueuesManager(mq);
+    registry.register(queue, 'pk-task', {multiple: false, parallel: false, retries: 2, async onTask() {}});
+    const inputs = [{...task('quarantine'), disposition: 'discard'}, {...task('retry'), disposition: 'discard'}];
+    await store.scheduleTasks(inputs);
+    try {
+        for (const row of inputs) {
+            const actions = new Actions<ObjectId>('async');
+            actions.forkForTask(row).fail(row, row.id.equals(inputs[0].id)
+                ? {disposition: 'quarantine', reason: 'invalid'} : 'transient');
+            const completion = new AsyncActions(mq, new TaskStore(store), registry, actions, row, () => store.generateId());
+            await completion.onPromiseFulfilled();
+        }
+        const [quarantined] = await store.getTasksByIds([inputs[0].id]);
+        expect(quarantined.status).toBe('quarantined');
+        expect(quarantined.quarantined_at).toBeInstanceOf(Date);
+        const [retried] = await store.getTasksByIds([inputs[1].id]);
+        expect(retried).toMatchObject({status: 'scheduled', execution_stats: {retry_count: 1}});
+        expect(retried.quarantined_at).toBeUndefined();
+    } finally { await mq.shutdown(); }
 });
 
 test('one event batch persists discard, quarantine and scheduled retry independently', async () => {

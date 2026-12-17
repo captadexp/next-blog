@@ -46,6 +46,8 @@ Submit with `worker.addTasks(tasks)` and drain with `await worker.shutdown()`. S
 
 An executor can choose the outcome of an individual failure. `actions.fail(task, error)` follows the retry budget. `actions.fail(task, {disposition: 'quarantine', reason: error})` immediately makes the task available for operator replay. `actions.fail(task, {disposition: 'discard', reason: error})` records a terminal discard without retry. Both terminal choices count as failed flow steps. Batch executors can choose per task or pass the same failure to `failAll()`.
 
+Upgrade all runners sharing the task store to 2.2 before enabling explicit discard. Before rolling back to 2.1, finish pending discard finalizations with a 2.2 runner. A 2.1 finalizer treats an interrupted discard as a success.
+
 ### Deterministic execution in tests
 
 Configure the handler with `schedulerMode: 'manual'` and an `ImmediateQueue`. Register executors normally, then start the handler.

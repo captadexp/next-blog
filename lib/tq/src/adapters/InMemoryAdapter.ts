@@ -1,5 +1,5 @@
 import {ITaskStorageAdapter, TaskStorageLifecycleConfig} from "./ITaskStorageAdapter";
-import {CronTask} from "./types";
+import {CronTask, taskUpsertUpdate} from "./types";
 import type {ITaskLifecycleProvider} from "../core/lifecycle.js";
 
 /**
@@ -129,12 +129,7 @@ class InMemoryAdapter implements ITaskStorageAdapter<string> {
             const existing = this.scheduledTasks.get(id);
             if (existing) {
                 if (existing.revision || !['scheduled','processing'].includes(existing.status)) continue;
-                Object.assign(existing, {
-                    status: task.status,
-                    execute_at: task.execute_at,
-                    execution_stats: task.execution_stats,
-                    updated_at: new Date()
-                });
+                Object.assign(existing, taskUpsertUpdate(task, new Date()));
             } else {
                 this.scheduledTasks.set(id, {...task, id});
             }
