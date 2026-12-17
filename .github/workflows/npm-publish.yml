@@ -21,6 +21,7 @@ on:
           - packages
           - lib
           - tq
+          - queues
           - both
       queue_version_bump:
         description: 'Stable MQ and TQ version increment'
@@ -29,6 +30,15 @@ on:
         options:
           - patch
           - minor
+      tq_version_bump:
+        description: 'Override the stable version increment for TQ'
+        type: choice
+        default: 'inherit'
+        options:
+          - inherit
+          - patch
+          - minor
+          - major
 
 jobs:
   build-and-publish:
@@ -60,7 +70,7 @@ jobs:
         run: bun run build:packages
 
       - name: Build lib
-        if: inputs.publish_target == 'lib' || inputs.publish_target == 'both' || inputs.publish_target == 'tq'
+        if: contains(fromJSON('["lib","both","tq","queues"]'), inputs.publish_target)
         run: bun run build:lib
 
       - name: Build plugins
@@ -72,7 +82,7 @@ jobs:
         run: bun run typecheck:packages
 
       - name: Run typecheck (lib)
-        if: inputs.publish_target == 'lib' || inputs.publish_target == 'both' || inputs.publish_target == 'tq'
+        if: contains(fromJSON('["lib","both","tq","queues"]'), inputs.publish_target)
         run: bun run typecheck:lib
 
       - name: Run typecheck (plugins)
@@ -96,12 +106,12 @@ jobs:
         run: ./.github/scripts/publish-package.sh packages/core "${{ inputs.release_type }}"
 
       - name: Version and publish MQ
-        if: inputs.publish_target == 'lib' || inputs.publish_target == 'both'
+        if: contains(fromJSON('["lib","both","queues"]'), inputs.publish_target)
         run: ./.github/scripts/publish-package.sh lib/mq "${{ inputs.release_type }}" "${{ inputs.queue_version_bump }}"
 
       - name: Version and publish TQ
-        if: inputs.publish_target == 'lib' || inputs.publish_target == 'both' || inputs.publish_target == 'tq'
-        run: ./.github/scripts/publish-package.sh lib/tq "${{ inputs.release_type }}" "${{ inputs.queue_version_bump }}"
+        if: contains(fromJSON('["lib","both","tq","queues"]'), inputs.publish_target)
+        run: ./.github/scripts/publish-package.sh lib/tq "${{ inputs.release_type }}" "${{ inputs.tq_version_bump == 'inherit' && inputs.queue_version_bump || inputs.tq_version_bump }}"
 
       - name: Commit and push version changes
         if: inputs.release_type == 'latest' || inputs.release_type == 'beta'
